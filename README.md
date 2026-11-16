@@ -33,7 +33,7 @@ The examples below use the default port. With a custom `addr` in your
 registration and listener verification too (`bullseye serve --print-addr`).
 
 ```bash
-supervisor/install.sh          # renders supervisor.d/bullseye.ini and starts it
+launchd/install.sh             # renders the LaunchAgent com.marcelocantos.bullseye and loads it
 claude mcp add --scope user --transport http bullseye http://127.0.0.1:18743/mcp
 # or
 grok mcp add --transport http bullseye http://127.0.0.1:18743/mcp
@@ -76,7 +76,7 @@ following prompt into the agent:
 Install bullseye from https://github.com/marcelocantos/bullseye.
 Installation is not complete until every step succeeds:
 1. brew install marcelocantos/tap/bullseye
-2. Start the HTTP MCP daemon: run supervisor/install.sh from a clone of the repo.
+2. Start the HTTP MCP daemon: run launchd/install.sh from a clone of the repo.
    Confirm it is listening: lsof -iTCP:18743 -sTCP:LISTEN
    Do NOT probe /mcp with curl — MCP answers JSON-RPC POSTs, so a GET looks dead.
 3. Register it:
@@ -147,7 +147,7 @@ then start or restart the daemon:
 
 ```bash
 bullseye serve
-supervisor/install.sh # supervised daemon: reads the same config file
+launchd/install.sh # LaunchAgent daemon: reads the same config file
 ```
 
 The panel is a WebSocket at `ws://127.0.0.1:18743/plugins/t3` on the same

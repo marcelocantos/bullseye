@@ -106,7 +106,8 @@ use `--no-config` except for the isolated config journey.
 
 HTTP is the only MCP transport (🎯T81): `bullseye serve [--addr HOST:PORT]`
 serves `/mcp`, default `127.0.0.1:18743`, env `BULLSEYE_ADDR`. Agents reach
-it through an mcpbridge `url` entry; supervisord owns the process.
+it through an mcpbridge `url` entry; launchd owns the process (LaunchAgent
+`com.marcelocantos.bullseye`).
 
 A bare `bullseye` invocation is a stale stdio registration and exits
 non-zero with migration instructions, writing nothing to stdout — usage
@@ -116,9 +117,13 @@ than fail it.
 Loopback only, deliberately: the ledger is a local artifact and the
 server carries no authentication of its own.
 
-Install the daemon with `supervisor/install.sh`, which renders
-`supervisor/bullseye.ini` into `supervisor.d`, evicts any other owner of
-the port, and starts it. The program runs the **Homebrew** binary, so a
+Install the daemon with `launchd/install.sh`, which renders
+`launchd/com.marcelocantos.bullseye.plist` into `~/Library/LaunchAgents`,
+evicts any other owner of the port, and loads it. Restart it with
+`launchctl kickstart -k gui/$(id -u)/com.marcelocantos.bullseye` (or
+`svc restart bullseye` where the `svc` helper is installed); check it with
+`launchctl print gui/$(id -u)/com.marcelocantos.bullseye`. It logs to
+`~/.local/var/log/bullseye.log`. The program runs the **Homebrew** binary, so a
 tree build never squats the shared port — every agent on the machine
 talks to that one process, and unreleased tool schemas must not reach
 them. To run unreleased code, set `BULLSEYE_BIN` and a different
@@ -190,8 +195,8 @@ only in `baseUrl`; T3 would also accept `+<instance>`) and removes
 it on SIGINT/SIGTERM and return, only if the file is still the one it
 wrote (same device/inode/mtime and contents). The T3 side consents per user; T3 owns that UI and persistence,
 Bullseye owns the manifest and probe. Supervised daemon:
-`BULLSEYE_T3_PLUGIN=1 supervisor/install.sh` renders the variable into
-`supervisor.d/bullseye.ini` as an override. Without that variable the daemon
+`BULLSEYE_T3_PLUGIN=1 launchd/install.sh` renders the variable into the
+LaunchAgent plist as an override. Without that variable the daemon
 uses `t3_plugin` from its YAML configuration. Tests: `tests/t3_plugin_test.rs` boots the binary with
 `BULLSEYE_DATA_DIR`/`HOME` in a tempdir on a free port, mutates
 ledgers with the real CLI and through row actions, and checks panels,
@@ -228,7 +233,7 @@ Local, from the dev Mac. There is no release workflow:
 ```bash
 make release-dist   # dist/bullseye-<ver>-{darwin-arm64,linux-amd64,linux-arm64}.tar.gz
 make release-tap    # push the formula to marcelocantos/homebrew-tap (release must exist)
-make release        # gate + dist + gh release create + tap + brew upgrade + supervisord restart + verify
+make release        # gate + dist + gh release create + tap + brew upgrade + launchd restart + verify
 ```
 
 The Linux tarballs cross-compile here through `cargo-zigbuild`, which

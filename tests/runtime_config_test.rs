@@ -341,7 +341,7 @@ fn supervised_startup_does_not_bake_in_defaults_that_mask_the_file() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
     let run = |flag: Option<&str>| {
         let mut cmd = Command::new("/bin/sh");
-        cmd.arg(repo.join("supervisor/install.sh"));
+        cmd.arg(repo.join("launchd/install.sh"));
         cmd.env_remove("BULLSEYE_ADDR")
             .env_remove("BULLSEYE_PORT")
             .env_remove("BULLSEYE_T3_PLUGIN")
@@ -349,8 +349,7 @@ fn supervised_startup_does_not_bake_in_defaults_that_mask_the_file() {
             .env_remove("XDG_CONFIG_HOME");
         cmd.env("HOME", home.path())
             .env("BULLSEYE_BIN", BIN)
-            .env("SUPERVISOR_SKIP_CTL", "1")
-            .env("SUPERVISOR_CONF_DIR", home.path().join("supervisor.d"));
+            .env("LAUNCHD_SKIP_LOAD", "1");
         if let Some(flag) = flag {
             cmd.env("BULLSEYE_T3_PLUGIN", flag);
         }
@@ -360,17 +359,28 @@ fn supervised_startup_does_not_bake_in_defaults_that_mask_the_file() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        let ini = std::fs::read_to_string(home.path().join("supervisor.d/bullseye.ini")).unwrap();
-        ini.lines()
-            .find(|line| line.starts_with("environment="))
+        let plist = std::fs::read_to_string(
+            home.path()
+                .join("Library/LaunchAgents/com.marcelocantos.bullseye.plist"),
+        )
+        .unwrap();
+        // The EnvironmentVariables dict, flattened so key/value pairs read
+        // as `<key>K</key><string>V</string>`.
+        let env = plist
+            .split("<key>EnvironmentVariables</key>")
+            .nth(1)
             .unwrap()
-            .to_string()
+            .split("</dict>")
+            .next()
+            .unwrap();
+        env.lines().map(str::trim).collect::<String>()
     };
     let environment = run(None);
-    assert!(!environment.contains("BULLSEYE_ADDR="));
-    assert!(!environment.contains("BULLSEYE_T3_PLUGIN="));
-    assert!(run(Some("false")).contains("BULLSEYE_T3_PLUGIN=\"0\""));
-    assert!(run(Some("TrUe")).contains("BULLSEYE_T3_PLUGIN=\"1\""));
+    assert!(environment.contains("<key>HOME</key>"));
+    assert!(!environment.contains("BULLSEYE_ADDR"));
+    assert!(!environment.contains("BULLSEYE_T3_PLUGIN"));
+    assert!(run(Some("false")).contains("<key>BULLSEYE_T3_PLUGIN</key><string>0</string>"));
+    assert!(run(Some("TrUe")).contains("<key>BULLSEYE_T3_PLUGIN</key><string>1</string>"));
     let out = command(home.path())
         .args(["serve", "--print-addr"])
         .output()

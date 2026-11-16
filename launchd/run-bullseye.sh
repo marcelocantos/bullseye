@@ -1,5 +1,5 @@
 #!/bin/sh
-# Start `bullseye serve` for supervisord. Homebrew binary only on the
+# Start `bullseye serve` under launchd. Homebrew binary only on the
 # shared port: a tree build there would serve unreleased tool schemas to
 # every agent on the machine, which is the failure mode the Cellar-only
 # rule exists to prevent.

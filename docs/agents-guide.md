@@ -20,7 +20,7 @@ local clean rebuilds of the MCP core; see
 For T3 Code sidebar panels, use a T3 build with external panel support and
 Bullseye v0.61.0+ for YAML startup configuration. Set `t3_plugin: true` in
 `~/.config/bullseye/config.yaml`, then run `bullseye serve` or
-`supervisor/install.sh`. The same listener then serves
+`launchd/install.sh`. The same listener then serves
 `/mcp` and `/plugins/t3`; the panel endpoint is disabled by default.
 Bullseye then advertises itself to T3 Code (a manifest in
 `$XDG_DATA_HOME/t3code/plugins/github.com+marcelocantos+bullseye.json`, one slot where the latest daemon wins; removed on exit); the T3 user chooses **Enable**
@@ -48,10 +48,10 @@ but no MCP client can talk to it.
    ```bash
    brew install marcelocantos/tap/bullseye
    ```
-2. **Start the HTTP daemon (preferred transport).** One supervised
+2. **Start the HTTP daemon (preferred transport).** One launchd-managed
    process serves every agent on the machine:
    ```bash
-   supervisor/install.sh     # from a clone; renders supervisor.d/bullseye.ini
+   launchd/install.sh        # from a clone; renders the LaunchAgent com.marcelocantos.bullseye
    lsof -iTCP:18743 -sTCP:LISTEN    # confirm it is listening
    ```
    These examples use the default address. If `addr` is customized in
