@@ -24,7 +24,7 @@ Changes affecting the interaction surface, newest first:
   Precedence is defaults < file < environment < CLI. `--config` selects a
   file; `--no-config` bypasses files. Explicit false overrides disable
   configured booleans. `serve --print-addr` resolves settings without binding.
-  The supervisor installer validates this address before stopping a listener.
+  The launchd installer validates this address before stopping a listener.
 
 - **Structured model preferences** (v0.61.0, 🎯T107). Optional target `models`
   has independent `execute`/`review` preferences, capability class,

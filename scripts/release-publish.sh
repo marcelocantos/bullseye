@@ -41,9 +41,10 @@ done
 
 require_gh
 
-# `brew upgrade` updates the Cellar binary; the supervised HTTP daemon on
-# :18743 keeps the old image until restarted. This is part of shipping —
-# not an optional post-release chore for the owner.
+# `brew upgrade` updates the Cellar binary; the HTTP daemon on :18743
+# (LaunchAgent com.marcelocantos.bullseye, from launchd/install.sh) keeps
+# the old image until restarted. This is part of shipping — not an
+# optional post-release chore for the owner.
 restart_local_bullseye_daemon() {
 	local want_version="$1"
 	local port=18743
@@ -51,18 +52,19 @@ restart_local_bullseye_daemon() {
 		port="${BULLSEYE_ADDR##*:}"
 	fi
 
-	if command -v supervisorctl >/dev/null 2>&1; then
-		if supervisorctl status bullseye >/dev/null 2>&1; then
-			echo "release-publish: supervisorctl restart bullseye …" >&2
-			supervisorctl restart bullseye
-		else
-			echo "release-publish: bullseye not in supervisord — skipping daemon restart" >&2
-			return 0
-		fi
-	else
-		echo "release-publish: supervisorctl not on PATH — skipping daemon restart" >&2
+	local label=com.marcelocantos.bullseye
+	local service
+	service="gui/$(id -u)/${label}"
+	if ! command -v launchctl >/dev/null 2>&1; then
+		echo "release-publish: launchctl not on PATH — skipping daemon restart" >&2
 		return 0
 	fi
+	if ! launchctl print "$service" >/dev/null 2>&1; then
+		echo "release-publish: ${label} not loaded in launchd — skipping daemon restart" >&2
+		return 0
+	fi
+	echo "release-publish: launchctl kickstart -k ${service} …" >&2
+	launchctl kickstart -k "$service"
 
 	local i=0
 	while [[ "$i" -lt 30 ]]; do

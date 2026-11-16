@@ -8,10 +8,10 @@ relative. Put persistent choices in this file. The minimal T3 configuration is:
 t3_plugin: true
 ```
 
-Then start with `bullseye serve`, or run `supervisor/install.sh` for the
-supervised service. The installed binary must support configuration files;
+Then start with `bullseye serve`, or run `launchd/install.sh` for the
+LaunchAgent service. The installed binary must support configuration files;
 older releases only understand the environment and flag mechanisms. Upgrade
-to v0.61.0 or later before using the updated supervisor installer, which
+to v0.61.0 or later before using the launchd installer, which
 requires `serve --print-addr`.
 
 Precedence, lowest to highest: **built-in defaults < YAML file < environment
@@ -68,21 +68,21 @@ The location default only affects creating new ledgers; existing discovery
 is unchanged. T3's loopback restriction applies regardless of the source of
 its configuration. Process settings belong here; targets stay in `bullseye.yaml`.
 
-## Supervisor
+## LaunchAgent
 
 The launcher invokes `bullseye serve` and lets it read the user's file. It
 does not inject a default address or force the plugin off. The installer
-persists explicit `BULLSEYE_ADDR` and `BULLSEYE_T3_PLUGIN` overrides in its ini,
-including false. Re-render without these overrides to restore file control.
+persists explicit `BULLSEYE_ADDR` and `BULLSEYE_T3_PLUGIN` overrides in the
+plist's `EnvironmentVariables`, including false. Re-render without these overrides to restore file control.
 Legacy `BULLSEYE_PORT` remains an explicit loopback-address override.
 Invalid configuration aborts installation before any listener is stopped.
 
 The daemon must have the intended `HOME` and, when customized,
-`XDG_CONFIG_HOME`/`BULLSEYE_CONFIG` in its supervised environment. The
-installer's environment does not replace supervisord's own environment for
+`XDG_CONFIG_HOME`/`BULLSEYE_CONFIG` in its LaunchAgent environment. The
+installer's environment does not replace the plist's own environment for
 custom file selection. No personal file is created or rewritten automatically.
 
 Verification runs an isolated real daemon and CLI against scratch HOME,
 ports and ledgers: file-driven binding, plugin probe/discovery, MCP creation,
-CLI reads, overrides, false toggles and supervisor rendering. Existing
+CLI reads, overrides, false toggles and LaunchAgent rendering. Existing
 executable tests use `--no-config` to avoid personal configuration.

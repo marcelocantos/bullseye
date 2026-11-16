@@ -274,7 +274,7 @@ async fn main() -> SdkResult<()> {
         "bullseye no longer speaks stdio — HTTP is the only MCP transport.\n\
          \n\
          Start the server:   bullseye serve   (listens on {DEFAULT_SERVE_ADDR}, endpoint /mcp)\n\
-         Under supervisord:  supervisor/install.sh   (from a clone of the repo)\n\
+         Under launchd:      launchd/install.sh   (from a clone of the repo)\n\
          \n\
          Then register the URL rather than this binary:\n\
          \x20 claude mcp add --scope user --transport http bullseye http://{DEFAULT_SERVE_ADDR}/mcp\n\
