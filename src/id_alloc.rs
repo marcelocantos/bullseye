@@ -41,9 +41,15 @@
 //! - Two machines / clones that allocate without fetching each other can
 //!   still pick the same next `T{n}`; resolve by hand (or later policy
 //!   such as even/odd developer ranges) if it becomes a major issue.
-//! - Two worktrees allocating simultaneously: narrow race between the
-//!   worktree scan and the write; flock is per yaml path, not
-//!   cross-worktree. Sequential filings across worktrees are covered.
+//! - Allocation handlers hold a repository-wide lock across a fresh scan
+//!   and persistence, so healthy worktrees cannot issue the same ID.
+//! - A sibling worktree whose ledger does not answer within
+//!   [`SIBLING_READ_TIMEOUT`] (a stalled external volume) is skipped and
+//!   named in [`IdScan::unanswered`], exactly as an unmounted one
+//!   already contributes nothing: an ID filed there and not yet committed
+//!   can be issued again. Refusing instead would stop every create in the
+//!   repository for as long as the volume stalls, and waiting would stop
+//!   every write (analysis 2026-11-22, D3).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -72,6 +78,15 @@ static ID_RE: OnceLock<Regex> = OnceLock::new();
 type CachedLedgerKeys = (Instant, (std::time::SystemTime, u64), HashSet<String>);
 
 static WORKTREE_CACHE: Mutex<Option<HashMap<PathBuf, CachedLedgerKeys>>> = Mutex::new(None);
+
+/// How long a sibling worktree's ledger may take to answer before the
+/// scan skips it (D3).
+pub const SIBLING_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Sibling ledgers whose read is still parked on a helper thread. A later
+/// scan skips them at once instead of parking another thread behind the
+/// same stalled file.
+static PARKED_READS: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 
 /// One history scan per repo at a time so a burst of MCP writes does not
 /// each spawn a full `git log -p --all --remotes` against the same object
@@ -168,7 +183,40 @@ impl HistoricalIdsError {
 /// Memoised per-process keyed by the canonical repo-top path and the
 /// sorted ref-tip list (🎯T92).
 pub fn historical_ids(yaml_path: &Path) -> Result<HashSet<String>, HistoricalIdsError> {
-    try_historical_ids_bounded(yaml_path, GIT_QUERY_TIMEOUT)
+    scan_ids(yaml_path).map(|scan| scan.ids)
+}
+
+/// The IDs a create must avoid, and the sibling ledgers that could not
+/// contribute to them.
+#[derive(Debug, Default)]
+pub struct IdScan {
+    pub ids: HashSet<String>,
+    /// Sibling worktree ledgers that did not answer within
+    /// [`SIBLING_READ_TIMEOUT`] and were skipped.
+    pub unanswered: Vec<PathBuf>,
+}
+
+impl IdScan {
+    /// One line per skipped sibling, for the result text: the caller
+    /// should know which reservations it went without.
+    pub fn notes(&self) -> Vec<String> {
+        self.unanswered
+            .iter()
+            .map(|ledger| {
+                format!(
+                    "Note: worktree ledger {} did not answer within {}s and was skipped; \
+                     IDs filed there and not yet committed were not reserved.",
+                    ledger.display(),
+                    SIBLING_READ_TIMEOUT.as_secs()
+                )
+            })
+            .collect()
+    }
+}
+
+/// [`historical_ids`], also reporting the sibling ledgers it skipped.
+pub fn scan_ids(yaml_path: &Path) -> Result<IdScan, HistoricalIdsError> {
+    scan_historical_ids(yaml_path, GIT_QUERY_TIMEOUT)
 }
 
 /// Same scan as [`historical_ids`], with an explicit bound so tests can
@@ -177,7 +225,7 @@ pub fn try_historical_ids_bounded(
     yaml_path: &Path,
     timeout: Duration,
 ) -> Result<HashSet<String>, HistoricalIdsError> {
-    scan_historical_ids(yaml_path, timeout)
+    scan_historical_ids(yaml_path, timeout).map(|scan| scan.ids)
 }
 
 fn scan_failed(reason: impl Into<String>) -> HistoricalIdsError {
@@ -186,16 +234,13 @@ fn scan_failed(reason: impl Into<String>) -> HistoricalIdsError {
     }
 }
 
-fn scan_historical_ids(
-    yaml_path: &Path,
-    timeout: Duration,
-) -> Result<HashSet<String>, HistoricalIdsError> {
+fn scan_historical_ids(yaml_path: &Path, timeout: Duration) -> Result<IdScan, HistoricalIdsError> {
     let Some(parent) = yaml_path.parent() else {
-        return Ok(HashSet::new());
+        return Ok(IdScan::default());
     };
     let repo_top = match git_top_level_result(parent, timeout) {
         Ok(p) => p,
-        Err(GitQueryError::NotARepo) => return Ok(HashSet::new()),
+        Err(GitQueryError::NotARepo) => return Ok(IdScan::default()),
         Err(GitQueryError::Failed(reason)) => return Err(scan_failed(reason)),
     };
     let pathspec = relative_pathspec(yaml_path, &repo_top)
@@ -204,8 +249,9 @@ fn scan_historical_ids(
     // History is grow-only and cached by ref tips; the worktree ledgers
     // change without any ref moving, so they are read on every call.
     let mut ids = git_history_ids(&repo_top, &pathspec, timeout)?;
-    ids.extend(worktree_ledger_ids(&repo_top, &pathspec, timeout)?);
-    Ok(ids)
+    let (worktree_ids, unanswered) = worktree_ledger_ids(&repo_top, &pathspec, timeout)?;
+    ids.extend(worktree_ids);
+    Ok(IdScan { ids, unanswered })
 }
 
 /// Every key ever added to `pathspec` on any ref (🎯T28, 🎯T92).
@@ -266,6 +312,24 @@ fn git_history_ids(
     ) {
         Ok(body) => body,
         Err(GitQueryError::NotARepo) => return Ok(HashSet::new()),
+        // A remembered tip can be pruned (a branch deleted, then `git gc`):
+        // `--not <tip>` then fails with "bad object" on every later scan,
+        // because the tips are only replaced after a scan succeeds
+        // (analysis 2026-11-22, D5). Rescan in full once; the persisted
+        // IDs are kept, since history is grow-only, and the new tips
+        // replace the stale ones. A timeout is not retried: the full scan
+        // is the slower of the two.
+        Err(GitQueryError::Failed(reason)) if !full_scan && !reason.contains("timed out") => {
+            match run_history_log(&repo_top, true, &current_tips, &[], pathspec, timeout) {
+                Ok(body) => body,
+                Err(GitQueryError::NotARepo) => return Ok(HashSet::new()),
+                Err(GitQueryError::Failed(full_reason)) => {
+                    return Err(scan_failed(format!(
+                        "{reason}; the full rescan also failed: {full_reason}"
+                    )));
+                }
+            }
+        }
         Err(GitQueryError::Failed(reason)) => return Err(scan_failed(reason)),
     };
 
@@ -286,36 +350,100 @@ fn git_history_ids(
 /// the worktrees, or to read a ledger that exists, refuses allocation
 /// like a failed history scan: a guess from the rest could hand out the
 /// very ID the unread file holds.
+///
+/// A sibling's ledger that does not answer within
+/// [`SIBLING_READ_TIMEOUT`] is different: it is skipped and returned in
+/// the second element, because the file may sit on a volume that will
+/// not answer for hours, and waiting on it stops every write in the
+/// repository (D3). The caller's own ledger is read directly — the write
+/// is about to read it under the lock anyway.
 fn worktree_ledger_ids(
     repo_top: &Path,
     pathspec: &str,
     timeout: Duration,
-) -> Result<HashSet<String>, HistoricalIdsError> {
+) -> Result<(HashSet<String>, Vec<PathBuf>), HistoricalIdsError> {
     let listing = match git_query_detailed(
         repo_top,
         &["worktree", "list", "--porcelain", "-z"],
         timeout,
     ) {
         Ok(listing) => listing,
-        Err(GitQueryError::NotARepo) => return Ok(HashSet::new()),
+        Err(GitQueryError::NotARepo) => return Ok((HashSet::new(), Vec::new())),
         Err(GitQueryError::Failed(reason)) => return Err(scan_failed(reason)),
     };
 
     let mut ids = HashSet::new();
+    let mut unanswered = Vec::new();
     for field in listing.split('\0') {
         let Some(worktree) = field.strip_prefix("worktree ") else {
             continue;
         };
         let ledger = Path::new(worktree).join(pathspec);
-        let keys = ledger_keys(&ledger).map_err(|e| {
-            scan_failed(format!(
-                "could not read worktree ledger {}: {e}",
-                ledger.display()
-            ))
-        })?;
-        ids.extend(keys);
+        let read = if Path::new(worktree) == repo_top {
+            ledger_keys(&ledger).map(Some)
+        } else {
+            sibling_ledger_keys(&ledger, SIBLING_READ_TIMEOUT)
+        };
+        match read {
+            Ok(Some(keys)) => ids.extend(keys),
+            Ok(None) => unanswered.push(ledger),
+            Err(e) => {
+                return Err(scan_failed(format!(
+                    "could not read worktree ledger {}: {e}",
+                    ledger.display()
+                )));
+            }
+        }
     }
-    Ok(ids)
+    Ok((ids, unanswered))
+}
+
+/// Removes a path from [`PARKED_READS`] when the helper thread that
+/// owns it finishes, panics included.
+struct ParkedRead(PathBuf);
+
+impl Drop for ParkedRead {
+    fn drop(&mut self) {
+        let mut guard = PARKED_READS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(parked) = guard.as_mut() {
+            parked.remove(&self.0);
+        }
+    }
+}
+
+/// [`ledger_keys`] on a helper thread, waiting at most `bound`. `None`
+/// when the file did not answer in time, or when an earlier read of it
+/// is still parked. A read that answers late still fills the key cache.
+fn sibling_ledger_keys(path: &Path, bound: Duration) -> std::io::Result<Option<HashSet<String>>> {
+    {
+        let mut guard = PARKED_READS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard
+            .get_or_insert_with(HashSet::new)
+            .insert(path.to_path_buf())
+        {
+            return Ok(None);
+        }
+    }
+    let parked = ParkedRead(path.to_path_buf());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("bullseye-sibling-ledger".into())
+        .spawn(move || {
+            let result = ledger_keys(&parked.0);
+            drop(parked);
+            let _ = tx.send(result);
+        })?;
+    match rx.recv_timeout(bound) {
+        Ok(result) => result.map(Some),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(std::io::Error::other(
+            "the reader thread ended without an answer",
+        )),
+    }
 }
 
 /// Target keys in one ledger file, memoised by modification time and

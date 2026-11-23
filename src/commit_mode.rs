@@ -158,6 +158,7 @@ pub fn write_ledger_at_ref(
     message: &str,
     index_file: &Path,
 ) -> Result<WriteResult, WriteError> {
+    crate::call_scope::refuse_write_if_abandoned().map_err(WriteError::Git)?;
     let parent = ref_tip(repo, ref_name)?;
     let index_env = [("GIT_INDEX_FILE", index_path(index_file))];
 
@@ -190,6 +191,8 @@ pub fn write_ledger_at_ref(
     .to_string();
 
     // Expected-old CAS via update-ref (same guarantee as --stdin old-value line).
+    // The preceding git processes may have stalled past the call deadline.
+    crate::call_scope::refuse_write_if_abandoned().map_err(WriteError::Git)?;
     match cas_update_ref(repo, ref_name, &commit, &parent) {
         Ok(()) => Ok(WriteResult {
             commit_sha: commit,

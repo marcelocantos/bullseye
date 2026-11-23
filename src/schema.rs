@@ -131,13 +131,46 @@ pub struct TargetsFile {
     pub release_surface: Vec<String>,
 
     /// All targets keyed by ID (e.g., "T1", "T1.1").
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unique_targets")]
     pub targets: BTreeMap<String, Target>,
 
     /// Per-target YAML/schema deserialize failures from the last load (🎯T99).
     /// In-memory only; not written to disk.
     #[serde(skip, default)]
     pub load_parse_failures: BTreeMap<String, String>,
+}
+
+// BTreeMap's default deserializer overwrites duplicate keys. A merge that
+// keeps both target blocks must fail instead of discarding an accepted row.
+fn unique_targets<'de, D>(deserializer: D) -> Result<BTreeMap<String, Target>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct TargetsVisitor;
+    impl<'de> serde::de::Visitor<'de> for TargetsVisitor {
+        type Value = BTreeMap<String, Target>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a mapping of unique target IDs")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut targets = BTreeMap::new();
+            while let Some(id) = map.next_key::<String>()? {
+                if targets.contains_key(&id) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate target key {id}"
+                    )));
+                }
+                targets.insert(id, map.next_value::<Target>()?);
+            }
+            Ok(targets)
+        }
+    }
+    deserializer.deserialize_map(TargetsVisitor)
 }
 
 /// Ownership exclusion — this target is driven by someone else (🎯T43).

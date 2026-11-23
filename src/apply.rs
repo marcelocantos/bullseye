@@ -370,6 +370,16 @@ pub fn is_allocation_slot(key: &str) -> bool {
     key.starts_with('_')
 }
 
+/// Whether applying `req` to `file` creates a target, and so needs the
+/// repository's ID history: an allocation slot takes the next free ID,
+/// and an explicit new key must not reuse one recorded elsewhere. Every
+/// other write leaves the history unread (analysis 2026-11-22, D3).
+pub fn request_creates(file: &TargetsFile, req: &ApplyRequest) -> bool {
+    req.targets.keys().any(|key| {
+        is_allocation_slot(key) || !file.targets.contains_key(key) || req.remove.contains(key)
+    })
+}
+
 fn append_context_audit(target: &mut Target, entry: String) {
     if target.context.is_empty() {
         target.context = entry;

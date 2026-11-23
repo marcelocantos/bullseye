@@ -33,6 +33,13 @@ const DEFAULT_DATA_SUBDIR: &str = ".local/share/bullseye";
 pub const DEFAULT_LOCATION_ENV: &str = "BULLSEYE_DEFAULT_LOCATION";
 
 thread_local! {
+    // Test worker threads and their children each get a root that is
+    // removed at thread exit, including on panic. cfg(test) alone would
+    // miss the ordinary library linked by integration tests.
+    #[cfg(feature = "test-isolation")]
+    static TEST_EXTERNAL_ROOT: tempfile::TempDir =
+        tempfile::tempdir().expect("isolated test external root");
+
     /// Thread-local override for [`external_root`]. Set in tests so
     /// each test thread sees its own shadow tree without racing on
     /// `std::env::set_var` (which Rust 2024 marks `unsafe` because it
@@ -50,6 +57,17 @@ thread_local! {
 /// Process-level create default set from CLI `--default-location` at
 /// server startup. Set at most once per process.
 static PROCESS_DEFAULT_LOCATION: OnceLock<Location> = OnceLock::new();
+
+#[cfg(feature = "test-isolation")]
+static PRODUCT_PROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Called only by the executable entry point. Even when cargo test builds
+/// the CLI with dev features, subprocess journeys exercise its real config
+/// and environment resolution. Library test binaries never opt out.
+pub fn use_product_external_root() {
+    #[cfg(feature = "test-isolation")]
+    PRODUCT_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Install a thread-local override for the external shadow root.
 /// Tests call this at setup; production code never does.
@@ -121,6 +139,10 @@ fn home_dir() -> PathBuf {
 pub fn external_root() -> PathBuf {
     if let Some(dir) = DATA_DIR_OVERRIDE.with(|o| o.borrow().clone()) {
         return dir;
+    }
+    #[cfg(feature = "test-isolation")]
+    if !PRODUCT_PROCESS.load(std::sync::atomic::Ordering::Relaxed) {
+        return TEST_EXTERNAL_ROOT.with(|root| root.path().to_path_buf());
     }
     if let Some(settings) = crate::settings::current() {
         return settings.data_dir.clone();
