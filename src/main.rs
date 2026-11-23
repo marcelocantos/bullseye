@@ -88,6 +88,7 @@ fn server_details() -> InitializeResult {
 
 #[tokio::main]
 async fn main() -> SdkResult<()> {
+    bullseye::config::use_product_external_root();
     let args: Vec<String> = std::env::args().collect();
     let mut overrides = bullseye::settings::Overrides::default();
     let rest =

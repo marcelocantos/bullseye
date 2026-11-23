@@ -68,3 +68,83 @@ fn concurrent_mutations_in_one_process_do_not_lose_updates() {
         "every successful mutation must survive — {landed} of {THREADS} tags present means a lost update"
     );
 }
+
+#[test]
+fn concurrent_cli_creates_in_two_worktrees_never_reuse_an_id() {
+    use std::process::Command;
+    use std::sync::{Arc, Barrier};
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "master"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    git(&["config", "core.hooksPath", "/dev/null"]);
+    bullseye::store::create_at(dir.path(), bullseye::config::Location::InRepo, "concurrent")
+        .unwrap();
+    git(&["add", "bullseye.yaml"]);
+    git(&["commit", "-qm", "seed"]);
+    let other = dir.path().join("other");
+    git(&["worktree", "add", "-qb", "other", other.to_str().unwrap()]);
+    let barrier = Arc::new(Barrier::new(2));
+    let threads: Vec<_> = [dir.path().to_path_buf(), other.clone()]
+        .into_iter()
+        .enumerate()
+        .map(|(worker, cwd)| {
+            let barrier = barrier.clone();
+            let data = dir.path().join(format!("data-{worker}"));
+            std::thread::spawn(move || {
+                for turn in 0..8 {
+                    barrier.wait();
+                    let output = Command::new(env!("CARGO_BIN_EXE_bullseye"))
+                        .env("BULLSEYE_DATA_DIR", &data)
+                        .args([
+                            "--no-config",
+                            "commit",
+                            "--op",
+                            "track",
+                            "--name",
+                            &format!("worker {worker} turn {turn}"),
+                            "--acceptance",
+                            "done",
+                            "--cwd",
+                        ])
+                        .arg(&cwd)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        output.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    let main = bullseye::store::load(&dir.path().join("bullseye.yaml")).unwrap();
+    let other = bullseye::store::load(&other.join("bullseye.yaml")).unwrap();
+    assert_eq!(main.targets.len(), 9);
+    assert_eq!(other.targets.len(), 9);
+    let collisions: Vec<_> = main
+        .targets
+        .keys()
+        .filter(|id| id.as_str() != "T1" && other.targets.contains_key(*id))
+        .collect();
+    assert!(
+        collisions.is_empty(),
+        "distinct creates reused these IDs: {collisions:?}"
+    );
+}

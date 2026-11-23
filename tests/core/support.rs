@@ -687,3 +687,47 @@ impl Drop for ShadowFixture {
         bullseye::config::set_external_root_override(None);
     }
 }
+
+/// Replace `<dir>/bullseye.yaml` with a FIFO: `stat` answers at
+/// once and `open` for reading blocks until a writer appears — the shape
+/// of a volume that stopped answering reads (analysis 2026-11-22, D3).
+/// Returns the FIFO path and the ledger bytes it replaced.
+pub fn stall_ledger(dir: &std::path::Path) -> (std::path::PathBuf, Vec<u8>) {
+    let fifo = dir.join("bullseye.yaml");
+    let original = std::fs::read(&fifo).unwrap();
+    std::fs::remove_file(&fifo).unwrap();
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo runs");
+    assert!(status.success(), "mkfifo failed");
+    (fifo, original)
+}
+
+/// Wake every reader blocked on the FIFO and put a regular ledger back.
+/// Non-blocking open: with no reader parked there is nothing to wake.
+pub fn release_ledger(fifo: &std::path::Path, original: &[u8]) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(fifo);
+    let _ = std::fs::remove_file(fifo);
+    std::fs::write(fifo, original).unwrap();
+    if let Ok(mut w) = writer {
+        let _ = w.write_all(original);
+    }
+}
+
+/// Run `f` on a thread; `None` if it has not returned within `bound`.
+pub fn within<T: Send + 'static>(
+    bound: std::time::Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(bound).ok()
+}

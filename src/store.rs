@@ -152,9 +152,14 @@ pub(crate) fn read_disk_content_hash_line(path: &Path) -> Option<String> {
     };
     let prefix = HASH_LINE_PREFIX;
     let hay = &buf[..n];
-    let text = std::str::from_utf8(hay).ok()?;
-    text.lines()
-        .find_map(|l| l.strip_prefix(prefix).map(|h| h.trim().to_string()))
+    // Decode lines independently. The final body line may end halfway
+    // through a UTF-8 character; that cannot invalidate the ASCII banner.
+    hay.split(|byte| *byte == b'\n').find_map(|line| {
+        std::str::from_utf8(line)
+            .ok()?
+            .strip_prefix(prefix)
+            .map(|hash| hash.trim().to_string())
+    })
 }
 
 /// Human warning for a direct-edit hash mismatch (🎯T41).
@@ -812,6 +817,18 @@ pub fn load(path: &Path) -> Result<TargetsFile, LoadError> {
         None
     };
     let current_mtime = file_mtime(path);
+    // The freshness probe reads the file, so it runs before the cache
+    // mutex is taken: a ledger whose `open` does not return (a stalled
+    // volume) must stall only its own caller, never every load and save
+    // in the process (analysis 2026-11-22, D6).
+    let (current_len, current_hash) = if commit_mode {
+        (None, None)
+    } else {
+        (
+            std::fs::metadata(path).ok().map(|m| m.len()),
+            read_disk_content_hash_line(path),
+        )
+    };
 
     // --- Check cache under lock (no I/O inside) ---
     {
@@ -828,11 +845,8 @@ pub fn load(path: &Path) -> Result<TargetsFile, LoadError> {
                 // way an expired entry is a miss: a file we cannot stat must
                 // not be served from memory forever.
                 let mtime_ok = current_mtime.is_none() || current_mtime == Some(entry.mtime);
-                let len_ok = std::fs::metadata(path)
-                    .map(|m| m.len() == entry.file_len)
-                    .unwrap_or(false);
-                let hash_ok =
-                    read_disk_content_hash_line(path).as_deref() == Some(&entry.content_hash);
+                let len_ok = current_len == Some(entry.file_len);
+                let hash_ok = current_hash.as_deref() == Some(&entry.content_hash);
                 mtime_ok && len_ok && hash_ok && !crate::cache::expired(entry.stamped)
             };
             if fresh {
@@ -847,11 +861,11 @@ pub fn load(path: &Path) -> Result<TargetsFile, LoadError> {
             // Store in cache. Use the mtime we sampled before parsing; if the
             // file changes again before we store, the next call will detect it.
             let mtime = current_mtime.unwrap_or(SystemTime::UNIX_EPOCH);
+            let content_hash = compute_content_hash(&file);
+            let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
             let mut guard = PARSE_CACHE.lock().expect("parse cache mutex poisoned");
             let cache = guard.get_or_insert_with(HashMap::new);
             cache.retain(|_, e| !crate::cache::expired(e.stamped));
-            let content_hash = compute_content_hash(&file);
-            let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
             cache.insert(
                 key,
                 CacheEntry {
@@ -870,16 +884,22 @@ pub fn load(path: &Path) -> Result<TargetsFile, LoadError> {
             // cached copy. The stale copy might silently misinterpret fields.
             Err(e)
         }
+        // The tolerant YAML mapping parser diagnoses duplicate keys with
+        // this label. A cached parse must not conceal a merge collision.
+        Err(LoadError::Parse(message)) if message.contains("duplicate entry with key") => {
+            Err(LoadError::Parse(message))
+        }
         Err(e) => {
             // Soft error (I/O or parse failure). If we have a cached copy whose
             // stamped hash still matches what is on disk, serve it so the caller
             // keeps working while the file is mid-edit. If the hash moved, the
             // cache is stale — surface the parse error instead (🎯T96).
+            let disk_hash = read_disk_content_hash_line(path);
             let guard = PARSE_CACHE.lock().expect("parse cache mutex poisoned");
             if let Some(cache) = guard.as_ref()
                 && let Some(entry) = cache.get(&key)
             {
-                match read_disk_content_hash_line(path) {
+                match disk_hash {
                     None => return Ok(entry.file.clone()),
                     Some(h) if h == entry.content_hash => return Ok(entry.file.clone()),
                     Some(_) => {}
@@ -917,6 +937,7 @@ fn evict_cache(path: &Path) {
 pub fn save(path: &Path, file: &TargetsFile) -> Result<(), String> {
     // Banner + content_hash (🎯T41) + body. Hash covers canonical YAML only.
     let content = render_file_text(file)?;
+    crate::call_scope::refuse_write_if_abandoned()?;
 
     let parent = path
         .parent()
@@ -930,6 +951,8 @@ pub fn save(path: &Path, file: &TargetsFile) -> Result<(), String> {
     tmp.as_file_mut()
         .sync_all()
         .map_err(|e| format!("failed to fsync tempfile: {e}"))?;
+    // Tempfile creation, writing and fsync may have outlived the caller.
+    crate::call_scope::refuse_write_if_abandoned()?;
     tmp.persist(path).map_err(|e| {
         format!(
             "failed to rename tempfile to {}: {}",
@@ -1154,6 +1177,28 @@ impl From<MutationError> for String {
 /// the held file handle — drop it to release the lock.
 fn acquire_lock(yaml_path: &Path) -> Result<std::fs::File, MutationError> {
     let lock_path = lock_path_for(yaml_path)?;
+    acquire_lock_file(lock_path)
+}
+
+/// Serialize allocation across all worktrees of a repository. Hold this
+/// before scanning IDs and until the new rows have been persisted. A
+/// non-git/external ledger needs only its ordinary per-ledger lock.
+pub fn acquire_allocation_lock(yaml_path: &Path) -> Result<Option<std::fs::File>, MutationError> {
+    let parent = yaml_path.parent().unwrap_or(Path::new("."));
+    let common = match git_query_detailed(
+        parent,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        GIT_QUERY_TIMEOUT,
+    ) {
+        Ok(common) => PathBuf::from(common.trim()),
+        Err(crate::bounded::GitQueryError::NotARepo) => return Ok(None),
+        Err(e) => return Err(MutationError::LockIo(e.to_string())),
+    };
+    // This path is shared even when callers use different TMPDIRs.
+    acquire_lock_file(common.join("bullseye-allocation.lock")).map(Some)
+}
+
+fn acquire_lock_file(lock_path: PathBuf) -> Result<std::fs::File, MutationError> {
     if let Some(parent) = lock_path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| MutationError::LockIo(format!("create {}: {e}", parent.display())))?;
@@ -1211,6 +1256,7 @@ fn persist_locked_targets(path: &Path, file: &TargetsFile) -> Result<(), Mutatio
     if persist_enabled_for(path) {
         let repo = git_toplevel_for_ledger(path)?;
         let bytes = render_file_text(file).map_err(MutationError::Save)?;
+        crate::call_scope::refuse_write_if_abandoned().map_err(MutationError::Save)?;
         let ref_name = integration_ref_name();
         match crate::commit_mode::write_ledger_at_ref_with_retry(
             &repo,
@@ -1285,6 +1331,7 @@ pub fn with_locked_raw_ledger_write(
     tmp.as_file_mut()
         .sync_all()
         .map_err(|e| MutationError::Save(format!("failed to fsync tempfile: {e}")))?;
+    crate::call_scope::refuse_write_if_abandoned().map_err(MutationError::Save)?;
     tmp.persist(path).map_err(|e| {
         MutationError::Save(format!(
             "failed to rename tempfile to {}: {}",

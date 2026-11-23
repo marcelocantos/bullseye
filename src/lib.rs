@@ -5,6 +5,7 @@ pub mod api;
 pub mod apply;
 pub mod bounded;
 pub mod cache;
+pub mod call_scope;
 pub mod cli;
 pub mod commit_mode;
 pub mod config;

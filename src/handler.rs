@@ -49,36 +49,108 @@ impl ServerHandler for TargetHandler {
         _runtime: Arc<dyn McpServer>,
     ) -> Result<CallToolResult, CallToolError> {
         let tool: TargetTools = TargetTools::try_from(params)?;
+        run_blocking_call(CALL_DEADLINE, move || dispatch(tool)).await
+    }
+}
 
-        match tool {
-            // Core surface (🎯T45)
-            TargetTools::OpenTool(t) => handle_open(t),
-            TargetTools::QueryTool(t) => handle_query(t),
-            TargetTools::CommitTool(t) => handle_commit(t),
-            TargetTools::ApplyTool(t) => handle_apply(t),
-            TargetTools::PlanChecksTool(t) => handle_plan_checks(t),
-            // Compatibility shims + extended tools
-            TargetTools::ListTool(t) => handle_list(t),
-            TargetTools::GetTool(t) => handle_get(t),
-            TargetTools::PutTool(t) => handle_put(t),
-            TargetTools::RetireTool(t) => handle_retire(t),
-            TargetTools::RevertTool(t) => handle_revert(t),
-            TargetTools::SetAsideTool(t) => handle_set_aside(t),
-            TargetTools::SubdivideTool(t) => handle_subdivide(t),
-            TargetTools::FrontierTool(t) => handle_frontier(t),
-            TargetTools::ValidateTool(t) => handle_validate(t),
-            TargetTools::GraphTool(t) => handle_graph(t),
-            TargetTools::InitTool(t) => handle_init(t),
-            TargetTools::ImportTool(t) => handle_import(t),
-            TargetTools::ResolveTool(t) => handle_resolve(t),
-            TargetTools::StartupContextTool(t) => handle_startup_context(t),
-            TargetTools::PortfolioTool(t) => handle_portfolio(t),
-            TargetTools::SummaryTool(t) => handle_summary(t),
-            TargetTools::VerifyTool(t) => handle_verify(t),
-            TargetTools::ConvergenceTool(t) => handle_convergence(t),
-            TargetTools::GithubSyncTool(t) => handle_github_sync(t),
-            TargetTools::SyncPrioritiesTool(t) => handle_sync_priorities(t),
+/// How long the daemon waits for one tool call before answering with an
+/// error and abandoning it. Below the 300 s after which MCP clients have
+/// been seen to give up, so the caller hears the outcome (D7).
+pub const CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(240);
+
+/// Sets the abandon flag if the awaiting future is dropped (the request
+/// task was cancelled) or the deadline passes before the handler answers.
+struct AbandonUnlessAnswered {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    answered: bool,
+}
+
+impl Drop for AbandonUnlessAnswered {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+}
+
+/// Run a synchronous handler on tokio's blocking pool, never on a worker
+/// thread, and answer within `deadline` (analysis 2026-11-22, D7).
+///
+/// Handlers block on file and subprocess I/O. Run on a worker, a hung one
+/// removed that worker from every other call, and with as many hung calls
+/// as workers the daemon answered nothing. A handler that misses the
+/// deadline keeps its blocking thread — it cannot be interrupted — but
+/// is abandoned: [`crate::call_scope`] refuses any ledger write it
+/// reaches afterwards, so it does not land after its caller was told it
+/// failed.
+pub async fn run_blocking_call<F>(deadline: std::time::Duration, f: F) -> ToolResult
+where
+    F: FnOnce() -> ToolResult + Send + 'static,
+{
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut guard = AbandonUnlessAnswered {
+        flag: flag.clone(),
+        answered: false,
+    };
+    // `CallToolError` is not `Send`; carry its text across the thread.
+    let task = tokio::task::spawn_blocking(move || {
+        crate::call_scope::run_abandonable(flag, f).map_err(|e| e.to_string())
+    });
+    match tokio::time::timeout(deadline, task).await {
+        Ok(Ok(result)) => {
+            guard.answered = true;
+            result.map_err(CallToolError::from_message)
+        }
+        Ok(Err(join_error)) => {
+            guard.answered = true;
+            Err(tool_err(format!("the tool handler failed: {join_error}")))
+        }
+        Err(_elapsed) => {
+            drop(guard);
+            coded_err(
+                api::ErrorCode::Conflict,
+                format!(
+                    "the call did not finish within {}s and was abandoned; it was \
+                     probably waiting on a file that does not answer. A write that had \
+                     not yet been saved will not be saved. Re-read the ledger before \
+                     retrying.",
+                    deadline.as_secs()
+                ),
+            )
+        }
+    }
+}
+
+/// Route one parsed tool call to its synchronous handler.
+fn dispatch(tool: TargetTools) -> ToolResult {
+    match tool {
+        // Core surface (🎯T45)
+        TargetTools::OpenTool(t) => handle_open(t),
+        TargetTools::QueryTool(t) => handle_query(t),
+        TargetTools::CommitTool(t) => handle_commit(t),
+        TargetTools::ApplyTool(t) => handle_apply(t),
+        TargetTools::PlanChecksTool(t) => handle_plan_checks(t),
+        // Compatibility shims + extended tools
+        TargetTools::ListTool(t) => handle_list(t),
+        TargetTools::GetTool(t) => handle_get(t),
+        TargetTools::PutTool(t) => handle_put(t),
+        TargetTools::RetireTool(t) => handle_retire(t),
+        TargetTools::RevertTool(t) => handle_revert(t),
+        TargetTools::SetAsideTool(t) => handle_set_aside(t),
+        TargetTools::SubdivideTool(t) => handle_subdivide(t),
+        TargetTools::FrontierTool(t) => handle_frontier(t),
+        TargetTools::ValidateTool(t) => handle_validate(t),
+        TargetTools::GraphTool(t) => handle_graph(t),
+        TargetTools::InitTool(t) => handle_init(t),
+        TargetTools::ImportTool(t) => handle_import(t),
+        TargetTools::ResolveTool(t) => handle_resolve(t),
+        TargetTools::StartupContextTool(t) => handle_startup_context(t),
+        TargetTools::PortfolioTool(t) => handle_portfolio(t),
+        TargetTools::SummaryTool(t) => handle_summary(t),
+        TargetTools::VerifyTool(t) => handle_verify(t),
+        TargetTools::ConvergenceTool(t) => handle_convergence(t),
+        TargetTools::GithubSyncTool(t) => handle_github_sync(t),
+        TargetTools::SyncPrioritiesTool(t) => handle_sync_priorities(t),
     }
 }
 
@@ -1423,13 +1495,15 @@ pub fn handle_subdivide(t: crate::tools::SubdivideTool) -> ToolResult {
     let retire_reason = t.retire_reason.clone();
     let tail = t.tail.clone();
 
+    let _allocation_lock = store::acquire_allocation_lock(&path).map_err(mutation_tool_err)?;
     // 🎯T28: pull historical IDs from git before entering the locked
     // mutation so sub-target auto-assignment sees every slot ever
     // taken across branches, not just the current tree.
-    let historical = match id_alloc::historical_ids(&path) {
-        Ok(h) => h,
+    let scan = match id_alloc::scan_ids(&path) {
+        Ok(s) => s,
         Err(e) => return coded_err(e.code(), e.to_string()),
     };
+    let historical = &scan.ids;
 
     let gate_store =
         crate::gatecheck::FsGateStore::new(path.parent().unwrap_or_else(|| Path::new(".")));
@@ -1464,7 +1538,7 @@ pub fn handle_subdivide(t: crate::tools::SubdivideTool) -> ToolResult {
             child_specs,
             retire_reason.as_deref(),
             tail.as_deref(),
-            &historical,
+            historical,
         )
         .map_err(|e| api::CodedError::new(e.code(), e.to_string()))
     })
@@ -1500,6 +1574,9 @@ pub fn handle_subdivide(t: crate::tools::SubdivideTool) -> ToolResult {
             ops::SubdivideMode::Add => "(no change)",
         };
         out.push_str(&format!("\nParent status: {new_status}"));
+    }
+    for note in scan.notes() {
+        out.push_str(&format!("\n{note}"));
     }
     out.push_str(&format!("\nFile: {}", path.display()));
     let mut ids = result.created_children.clone();
@@ -2210,13 +2287,31 @@ pub fn apply_request_as(cwd: &str, req: crate::apply::ApplyRequest, op: &str) ->
     ensure_mutation_allowed(&path, cwd)?;
     check_apply_strings(&req).map_err(tool_err)?;
 
-    // Scan git history for every ID ever assigned (🎯T28), outside the
-    // lock: the subprocess is expensive on first call and must not be
-    // run while holding the file lock.
-    let historical = match id_alloc::historical_ids(&path) {
-        Ok(h) => h,
-        Err(e) => return coded_err(e.code(), e.to_string()),
+    // Scan outside the per-ledger lock, but hold the repository allocation
+    // lock across the fresh scan and persistence so another worktree cannot
+    // allocate from the same snapshot. Only a create needs it, and the
+    // scan reads every sibling worktree's ledger, which may sit on a
+    // volume that does not answer (D3) — so a request with an allocation
+    // slot scans up front, and any other scans only if the locked parse
+    // shows it creates a target after all.
+    let allocates = req
+        .targets
+        .keys()
+        .any(|k| crate::apply::is_allocation_slot(k));
+    let mut allocation_lock = if allocates {
+        store::acquire_allocation_lock(&path).map_err(mutation_tool_err)?
+    } else {
+        None
     };
+    let mut scan: Option<id_alloc::IdScan> = if allocates {
+        match id_alloc::scan_ids(&path) {
+            Ok(s) => Some(s),
+            Err(e) => return coded_err(e.code(), e.to_string()),
+        }
+    } else {
+        None
+    };
+    let no_history = std::collections::HashSet::new();
 
     // `apply::apply` already returns `ApplyError` (= `api::CodedError`),
     // and `with_locked_mutation`'s bound accepts it directly, so the
@@ -2239,9 +2334,27 @@ pub fn apply_request_as(cwd: &str, req: crate::apply::ApplyRequest, op: &str) ->
     let report = {
         let mut landed: Option<crate::apply::ApplyReport> = None;
         for attempt in 0..MAX_ATTEMPTS {
+            let needs_scan = std::cell::Cell::new(false);
             match store::with_locked_mutation(&path, |file| {
-                crate::apply::apply_with_gate(file, &req, &historical, &gate_store)
+                if scan.is_none() && crate::apply::request_creates(file, &req) {
+                    needs_scan.set(true);
+                    return Err(api::CodedError::new(
+                        api::ErrorCode::Conflict,
+                        "this request creates a target; scanning ID history first",
+                    ));
+                }
+                let historical = scan.as_ref().map_or(&no_history, |s| &s.ids);
+                crate::apply::apply_with_gate(file, &req, historical, &gate_store)
             }) {
+                Err(_) if needs_scan.get() => {
+                    allocation_lock =
+                        store::acquire_allocation_lock(&path).map_err(mutation_tool_err)?;
+                    match id_alloc::scan_ids(&path) {
+                        Ok(s) => scan = Some(s),
+                        Err(e) => return coded_err(e.code(), e.to_string()),
+                    }
+                    continue;
+                }
                 Ok(r) => {
                     if op == "achieve"
                         && !r.updated.is_empty()
@@ -2281,6 +2394,8 @@ pub fn apply_request_as(cwd: &str, req: crate::apply::ApplyRequest, op: &str) ->
         }
     };
 
+    drop(allocation_lock);
+
     let mut lines: Vec<String> = Vec::new();
     for id in &report.created {
         let name = read_target_name(&path, id);
@@ -2300,6 +2415,9 @@ pub fn apply_request_as(cwd: &str, req: crate::apply::ApplyRequest, op: &str) ->
     }
     if lines.is_empty() {
         lines.push("No changes — the fragment already matched the ledger.".to_string());
+    }
+    if let Some(scan) = &scan {
+        lines.extend(scan.notes());
     }
     lines.push(format!("File: {}", path.display()));
 

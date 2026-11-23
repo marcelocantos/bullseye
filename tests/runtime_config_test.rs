@@ -123,6 +123,194 @@ fn response(body: &str) -> Value {
 }
 
 #[test]
+fn live_mcp_dispatch_keeps_its_only_worker_free_while_an_import_read_is_parked() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let healthy = home.path().join("healthy");
+    let stalled = home.path().join("stalled");
+    std::fs::create_dir(&healthy).unwrap();
+    std::fs::create_dir(&stalled).unwrap();
+    bullseye::store::create_at(&healthy, bullseye::config::Location::InRepo, "healthy").unwrap();
+    let ledger =
+        bullseye::store::create_at(&stalled, bullseye::config::Location::InRepo, "stalled")
+            .unwrap();
+    let bytes = std::fs::read(&ledger).unwrap();
+    std::fs::remove_file(&ledger).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&ledger)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let port = port();
+    let _daemon = start(
+        {
+            let mut cmd = command(home.path());
+            cmd.env("TOKIO_WORKER_THREADS", "1")
+                .arg("--no-config")
+                .args(["serve", "--addr", &format!("127.0.0.1:{port}")]);
+            cmd
+        },
+        port,
+    );
+    let (headers, _) = http(
+        port,
+        "/mcp",
+        Some(
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"blocking-journey","version":"1"}}}),
+        ),
+        None,
+    );
+    let session = headers
+        .lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase()
+                .starts_with("mcp-session-id:")
+                .then(|| line.split_once(':').unwrap().1.trim().to_string())
+        })
+        .unwrap();
+    http(
+        port,
+        "/mcp",
+        Some(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})),
+        Some(&session),
+    );
+    let parked_session = session.clone();
+    let source = ledger.clone();
+    let parked = std::thread::spawn(move || {
+        http(
+            port,
+            "/mcp",
+            Some(
+                &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bullseye_import","arguments":{"cwd":stalled,"path":source,"location":"in_repo","force":true}}}),
+            ),
+            Some(&parked_session),
+        )
+    });
+    // A writer can open only after the real MCP reader has reached open(2).
+    let deadline = Instant::now() + DEADLINE;
+    let mut writer = loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&ledger)
+        {
+            Ok(writer) => break writer,
+            Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                assert!(Instant::now() < deadline, "MCP read never reached the FIFO");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => panic!("open FIFO writer: {e}"),
+        }
+    };
+    let (_, body) = http(
+        port,
+        "/mcp",
+        Some(
+            &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bullseye_query","arguments":{"cwd":healthy,"view":"list"}}}),
+        ),
+        Some(&session),
+    );
+    let result = response(&body);
+    // Restore a normal file before releasing the parked probe's first read.
+    std::fs::remove_file(&ledger).unwrap();
+    std::fs::write(&ledger, &bytes).unwrap();
+    writer.write_all(&bytes).unwrap();
+    drop(writer);
+    parked.join().unwrap();
+    assert!(result.get("error").is_none(), "{result}");
+    assert_ne!(result["result"]["isError"], true, "{result}");
+    assert!(body.contains("healthy"), "{body}");
+}
+
+#[test]
+fn duplicate_target_keys_refuse_cli_reads_and_writes_without_changing_bytes() {
+    let home = tempfile::tempdir().unwrap();
+    let ledger = home.path().join("bullseye.yaml");
+    for key in ["T1", "'T1'", "\"T1\""] {
+        let bytes = format!(
+            "schema_version: 5\ntargets:\n  T1:\n    name: first\n    value: 0\n    cost: 0\n    status: identified\n    acceptance: [a]\n    discovered: 2026-01-01\n  {key}:\n    name: second\n    value: 0\n    cost: 0\n    status: identified\n    acceptance: [b]\n    discovered: 2026-01-01\n"
+        );
+        std::fs::write(&ledger, &bytes).unwrap();
+        for args in [
+            vec!["query", "--view", "list", "--filter", "all"],
+            vec![
+                "commit",
+                "--op",
+                "rehash",
+                "--reason",
+                "review duplicate refusal",
+            ],
+        ] {
+            let output = command(home.path())
+                .arg("--no-config")
+                .args(args)
+                .arg("--cwd")
+                .arg(home.path())
+                .output()
+                .unwrap();
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "duplicate {key} must be refused");
+            assert!(
+                error.contains("duplicate") && error.contains("T1"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read(&ledger).unwrap(), bytes.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn cli_create_with_utf8_across_hash_probe_boundary_creates_exactly_once() {
+    let home = tempfile::tempdir().unwrap();
+    let ledger =
+        bullseye::store::create_at(home.path(), bullseye::config::Location::InRepo, "boundary")
+            .unwrap();
+    let mut file = bullseye::store::load(&ledger).unwrap();
+    file.targets.get_mut("T1").unwrap().context = "🎯 tail".into();
+    bullseye::store::save(&ledger, &file).unwrap();
+    let initial = std::fs::read_to_string(&ledger).unwrap();
+    let marker = initial.find('🎯').unwrap();
+    // Move the context's marker, not one in the banner, to byte 8191.
+    let marker = initial[marker..].rfind('🎯').unwrap() + marker;
+    let prefix = "x".repeat(8191 - marker);
+    file.targets.get_mut("T1").unwrap().context = format!("{prefix}🎯 tail");
+    bullseye::store::save(&ledger, &file).unwrap();
+    let bytes = std::fs::read(&ledger).unwrap();
+    assert_eq!(&bytes[8191..8195], "🎯".as_bytes());
+
+    let output = command(home.path())
+        .arg("--no-config")
+        .args([
+            "commit",
+            "--op",
+            "track",
+            "--name",
+            "Exactly one",
+            "--acceptance",
+            "done",
+            "--cwd",
+        ])
+        .arg(home.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let loaded = bullseye::store::load(&ledger).unwrap();
+    assert_eq!(
+        loaded.targets.len(),
+        2,
+        "one CLI request must create exactly once"
+    );
+    assert_eq!(loaded.targets["T2"].name, "Exactly one");
+}
+
+#[test]
 fn a_plain_serve_reads_the_default_file_and_serves_its_plugin_and_ledger_location() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();

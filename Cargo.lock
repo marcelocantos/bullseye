@@ -147,6 +147,7 @@ version = "0.61.0"
 dependencies = [
  "async-trait",
  "axum",
+ "bullseye",
  "chrono",
  "libc",
  "regex",

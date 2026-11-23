@@ -37,7 +37,7 @@ gate-checks:
 	  if cargo clippy --quiet --all-targets -- -D warnings >"$$log" 2>&1; then echo "✓ clippy"; \
 	  else echo "✗ clippy"; cat "$$log"; rm -f "$$log"; exit 1; fi; rm -f "$$log"
 	@log=$$(mktemp); \
-	  if cargo test --quiet >"$$log" 2>&1; then echo "✓ tests"; \
+	  if uv run --script scripts/test-isolated.py --quiet >"$$log" 2>&1; then echo "✓ tests (external root stayed empty)"; \
 	  else echo "✗ tests"; cat "$$log"; rm -f "$$log"; exit 1; fi; rm -f "$$log"
 # Bullseye eats its own cooking (🎯T86): the checks targets declare in this
 # ledger are run by this gate, so a declared check that goes red reddens the
@@ -69,7 +69,7 @@ bullseye: gate
 
 # Convenience aliases for common cargo commands.
 test:
-	cargo test
+	uv run --script scripts/test-isolated.py
 
 # TLC on the in-repo Convergence instance (faithful green + three mutants).
 # Wired into `bullseye` (the standing invariant), not into `gate` / `check`.

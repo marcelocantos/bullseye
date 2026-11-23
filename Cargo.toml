@@ -19,6 +19,8 @@ sqlite = ["dep:rusqlite"]
 # Event-path consumer: poll issuepipe Master → targets (🎯T33/T35).
 # Default build stays free of the HTTP client dep.
 github-issues = ["dep:ureq"]
+# Enabled by the self dev-dependency, never by a normal product build.
+test-isolation = []
 
 [[bench]]
 name = "hot_paths"
@@ -62,6 +64,9 @@ tokio = { version = "1.50.0", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+# Cargo unifies this feature into library/unit/integration test builds.
+# New test binaries and spawned threads inherit isolation automatically.
+bullseye = { path = ".", features = ["test-isolation"] }
 # 🎯T114: synchronous WebSocket client for the T3 panel endpoint tests.
 # Already in the tree via axum's `ws` feature; adds no crate.
 tungstenite = "0.29"

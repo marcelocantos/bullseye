@@ -616,3 +616,141 @@ fn worktree_whose_directory_is_gone_does_not_block_allocation() {
 
     config::set_external_root_override(None);
 }
+
+/// A repo with a locked sibling worktree whose ledger does not answer.
+fn repo_with_stalled_sibling() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    std::path::PathBuf,
+    Vec<u8>,
+) {
+    let (main, outside, worktree) = t913_repo_with_worktree();
+    t28_git(
+        main.path(),
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            "test",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    let (fifo, original) = stall_ledger(&worktree);
+    (main, outside, fifo, original)
+}
+
+#[test]
+fn write_that_allocates_nothing_never_reads_a_stalled_sibling() {
+    // D3: an update of an existing target used to run the worktree scan
+    // and block in `open` on the sibling's ledger for as long as the
+    // volume did not answer.
+    let _guard = t28_lock();
+    use bullseye::config;
+    let data = tempfile::tempdir().unwrap();
+    config::set_external_root_override(Some(data.path().to_path_buf()));
+    let (main, _outside, fifo, original) = repo_with_stalled_sibling();
+
+    let cwd = main.path().to_string_lossy().to_string();
+    let answer = within(std::time::Duration::from_secs(10), move || {
+        bullseye::handler::handle_apply(bullseye::tools::ApplyTool {
+            cwd,
+            fragment: "targets:\n  T1:\n    context_append: updated while a sibling stalls\n"
+                .into(),
+            base: None,
+            reason: None,
+        })
+        .map(text_from_call_result)
+        .map_err(|e| format!("{e:?}"))
+    });
+    release_ledger(&fifo, &original);
+    let text = answer
+        .expect("an update must not wait on a sibling worktree's ledger")
+        .expect("update succeeds");
+    assert!(text.contains("Updated 🎯T1"), "{text}");
+    assert!(
+        !text.contains("did not answer"),
+        "a write that allocates nothing must not touch siblings: {text}"
+    );
+    config::set_external_root_override(None);
+}
+
+#[test]
+fn allocating_write_skips_a_stalled_sibling_and_says_so() {
+    // D3: a create needs every worktree's keys, but a sibling that does
+    // not answer within the bound is skipped and named in the result,
+    // as an unmounted sibling (a missing file) already is in effect.
+    let _guard = t28_lock();
+    use bullseye::config;
+    let data = tempfile::tempdir().unwrap();
+    config::set_external_root_override(Some(data.path().to_path_buf()));
+    let (main, _outside, fifo, original) = repo_with_stalled_sibling();
+
+    let bound = std::time::Duration::from_secs(15);
+    let main_path = main.path().to_path_buf();
+    let first = within(bound, move || t913_put(&main_path, None));
+    let main_path = main.path().to_path_buf();
+    // The first read is still parked; a second write must not park
+    // another thread behind it, and must still say what it skipped.
+    let second = within(bound, move || t913_put(&main_path, None));
+    release_ledger(&fifo, &original);
+
+    for (n, answer) in [first, second].into_iter().enumerate() {
+        let text = answer
+            .unwrap_or_else(|| panic!("create {n} must return while a sibling stalls"))
+            .unwrap_or_else(|e| panic!("create {n} succeeds: {e}"));
+        assert!(text.contains("Created 🎯T"), "{text}");
+        assert!(
+            text.contains("did not answer") && text.contains("worker/bullseye.yaml"),
+            "result must name the sibling it skipped: {text}"
+        );
+    }
+    config::set_external_root_override(None);
+}
+
+#[test]
+fn a_pruned_remembered_tip_does_not_disable_the_scan() {
+    // Analysis 2026-11-22, D5: the incremental scan runs
+    // `git log <new tips> --not <remembered tips>`; once a remembered tip
+    // is pruned by `git gc`, git answers `fatal: bad object` on every
+    // later write until someone deletes the ID-history store by hand.
+    let _guard = t28_lock();
+    use bullseye::{config, id_alloc};
+    let data = tempfile::tempdir().unwrap();
+    config::set_external_root_override(Some(data.path().to_path_buf()));
+    let tmp = t28_repo_with_branched_id();
+    let yaml = tmp.path().join("bullseye.yaml");
+
+    // Remember the feature branch's tip, then lose it for good.
+    let ids = id_alloc::historical_ids(&yaml).expect("first scan");
+    assert!(ids.contains("T3"), "{ids:?}");
+    t28_git(tmp.path(), &["branch", "-q", "-D", "feature"]);
+    t28_git(tmp.path(), &["reflog", "expire", "--expire=now", "--all"]);
+    t28_git(tmp.path(), &["gc", "-q", "--prune=now"]);
+    // A new tip makes the next scan incremental.
+    t28_git(
+        tmp.path(),
+        &["commit", "-q", "--allow-empty", "-m", "move master"],
+    );
+    id_alloc::clear_process_cache_for_tests();
+
+    let ids =
+        id_alloc::historical_ids(&yaml).expect("a pruned remembered tip must not fail the scan");
+    assert!(
+        ids.contains("T2") && ids.contains("T3"),
+        "grow-only history keeps the pruned branch's IDs: {ids:?}"
+    );
+    // And the store has recovered: the scan after that is incremental
+    // again rather than failing or rescanning in full forever.
+    t28_git(
+        tmp.path(),
+        &["commit", "-q", "--allow-empty", "-m", "move again"],
+    );
+    id_alloc::clear_process_cache_for_tests();
+    id_alloc::historical_ids(&yaml).expect("later scans succeed");
+    let args = id_alloc::last_git_log_args_for_tests().unwrap();
+    assert!(
+        args.iter().any(|a| a == "--not"),
+        "the recovered store is incremental again: {args:?}"
+    );
+    config::set_external_root_override(None);
+}

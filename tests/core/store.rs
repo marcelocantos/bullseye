@@ -844,3 +844,189 @@ fn validate_strategy_valid_passes() {
 }
 
 // ── 🎯T24: refuse mutation in submodule replicas / detached HEAD ────────────
+
+#[test]
+fn a_ledger_that_does_not_answer_never_stops_loads_and_saves_of_another() {
+    // Analysis 2026-11-22, D6: `load` probed a cached ledger's freshness
+    // (metadata and the hash-line read) while holding the process-wide
+    // parse-cache mutex, so one ledger whose `open` did not return
+    // stopped every load and every save in the process.
+    let stalled_dir = tempfile::tempdir().unwrap();
+    let stalled =
+        store::create_at(stalled_dir.path(), bullseye::config::Location::InRepo, "a").unwrap();
+    store::load(&stalled).expect("warm the parse cache");
+    let healthy_dir = tempfile::tempdir().unwrap();
+    let healthy =
+        store::create_at(healthy_dir.path(), bullseye::config::Location::InRepo, "b").unwrap();
+    store::load(&healthy).expect("warm the parse cache");
+
+    let (fifo, original) = stall_ledger(stalled_dir.path());
+    let parked_path = stalled.clone();
+    let parked = std::thread::spawn(move || store::load(&parked_path).map(|_| ()));
+    // Let the parked load reach its blocking `open`.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    let healthy_path = healthy.clone();
+    let answered = within(std::time::Duration::from_secs(5), move || {
+        let file = store::load(&healthy_path).map_err(|e| e.to_string())?;
+        store::save(&healthy_path, &file).map_err(|e| e.to_string())?;
+        store::load(&healthy_path)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    });
+    release_ledger(&fifo, &original);
+    parked
+        .join()
+        .unwrap()
+        .expect("parked load answers once released");
+    answered
+        .expect("a stalled ledger must not stop another ledger's load and save")
+        .expect("healthy load and save succeed");
+}
+
+/// A tokio runtime with one worker thread: the smallest daemon in which
+/// a call that blocks its worker would block every other call (D7).
+fn one_worker_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_time()
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn a_hung_call_does_not_hold_the_daemons_worker() {
+    // Analysis 2026-11-22, D7: handlers ran on the tokio worker, so as
+    // many hung calls as workers left the daemon answering nothing.
+    use bullseye::handler::run_blocking_call;
+    let rt = one_worker_runtime();
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let hung = rt.spawn(async move {
+        run_blocking_call(std::time::Duration::from_secs(30), move || {
+            let _ = hold.recv();
+            Ok(rust_mcp_sdk::schema::CallToolResult::text_content(vec![
+                "hung call".to_string().into(),
+            ]))
+        })
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    });
+    let answered = within(std::time::Duration::from_secs(5), move || {
+        rt.block_on(async {
+            // Give the hung call time to occupy whatever it runs on.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let quick = run_blocking_call(std::time::Duration::from_secs(30), || {
+                Ok(rust_mcp_sdk::schema::CallToolResult::text_content(vec![
+                    "quick call".to_string().into(),
+                ]))
+            });
+            let out = quick.await.map(text_from_call_result);
+            let _ = release.send(());
+            let _ = hung.await;
+            out.map_err(|e| e.to_string())
+        })
+    });
+    let text = answered
+        .expect("a second call must answer while the first is hung")
+        .expect("quick call succeeds");
+    assert!(text.contains("quick call"), "{text}");
+}
+
+#[test]
+fn an_abandoned_call_does_not_write_when_it_wakes() {
+    // D7: a call that outlives its deadline is answered with an error at
+    // once; when its thread wakes it must not save, because its caller
+    // was told it failed.
+    use bullseye::handler::run_blocking_call;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = store::create_at(tmp.path(), bullseye::config::Location::InRepo, "d7").unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let rt = one_worker_runtime();
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let (saved_tx, saved_rx) = std::sync::mpsc::channel();
+    let write_path = path.clone();
+    // A handle, not the runtime: dropping a runtime waits for its parked
+    // blocking threads, and this one is parked on purpose.
+    let handle = rt.handle().clone();
+    let answer = within(std::time::Duration::from_secs(5), move || {
+        handle
+            .block_on(run_blocking_call(
+                std::time::Duration::from_millis(300),
+                move || {
+                    let mut file = store::load(&write_path).unwrap();
+                    file.targets.get_mut("T1").unwrap().context = "landed late".into();
+                    let _ = hold.recv();
+                    let _ = saved_tx.send(store::save(&write_path, &file));
+                    Ok(rust_mcp_sdk::schema::CallToolResult::text_content(vec![
+                        "late".to_string().into(),
+                    ]))
+                },
+            ))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    });
+    let answer = answer.expect("the deadline must answer the caller promptly");
+    let err = answer.expect_err("a call past its deadline answers with an error");
+    assert!(err.contains("abandoned"), "{err}");
+
+    release.send(()).unwrap();
+    let saved = saved_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the abandoned handler finishes once released");
+    let refusal = saved.expect_err("an abandoned call's save must be refused");
+    assert!(refusal.contains("abandoned"), "{refusal}");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "nothing may land after the caller was told the call failed"
+    );
+    rt.shutdown_background();
+}
+
+#[test]
+fn abandoned_commit_mode_cannot_advance_the_ref() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let dir = tempfile::tempdir().unwrap();
+    t28_git_init(dir.path());
+    let path = store::create_at(dir.path(), bullseye::config::Location::InRepo, "abandon").unwrap();
+    t28_git(dir.path(), &["add", "bullseye.yaml"]);
+    t28_git(dir.path(), &["commit", "-qm", "seed"]);
+    let before = std::fs::read(&path).unwrap();
+    let mut file = store::load(&path).unwrap();
+    file.targets.get_mut("T1").unwrap().context = "late commit".into();
+    let bytes = store::render_file_text(&file).unwrap();
+    let result = bullseye::call_scope::run_abandonable(Arc::new(AtomicBool::new(true)), || {
+        bullseye::commit_mode::write_ledger_at_ref_with_retry(
+            dir.path(),
+            "refs/heads/master",
+            bytes.as_bytes(),
+            "late",
+            1,
+        )
+    });
+    assert!(result.is_err(), "abandoned commit must not move the ref");
+    let tip = std::process::Command::new("git")
+        .current_dir(dir.path())
+        .args(["show", "master:bullseye.yaml"])
+        .output()
+        .unwrap();
+    assert!(tip.status.success());
+    assert_eq!(tip.stdout, before);
+}
+
+#[test]
+fn duplicate_target_keys_cannot_be_hidden_by_a_warm_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path =
+        store::create_at(tmp.path(), bullseye::config::Location::InRepo, "duplicate").unwrap();
+    store::load(&path).unwrap();
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    let target = text[text.find("  T1:\n").unwrap()..].to_string();
+    text.push_str(&target);
+    std::fs::write(&path, &text).unwrap();
+    let error = store::load(&path).expect_err("duplicate target must not be served from cache");
+    assert!(error.to_string().contains("duplicate"), "{error}");
+    assert!(error.to_string().contains("T1"), "{error}");
+}
