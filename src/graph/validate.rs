@@ -86,7 +86,8 @@ pub fn graph_hygiene_warnings(file: &TargetsFile) -> Vec<String> {
     if active.is_empty() {
         return warnings;
     }
-    let today = chrono::Utc::now().date_naive();
+    // Same local calendar day as `frontier` (defect hunt 2026-11-20 #14).
+    let today = chrono::Local::now().date_naive();
     let front = frontier_on(file, today);
     if front.is_empty() {
         let blocked = active

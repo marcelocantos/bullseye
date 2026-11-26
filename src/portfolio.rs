@@ -169,6 +169,10 @@ pub fn discover_repos(root: &Path, max_depth: usize, momentum: &[Momentum]) -> P
     // pass 2 can resolve cross-repo enabler values.
     struct RawRepo {
         summary: RepoSummary,
+        /// Every target's enabler value. Achieved targets contribute 0.
+        /// Off-frontier targets stay here so a blocked downstream value
+        /// is not replaced by the capability fallback (defect hunt #17).
+        values: Vec<(String, f64)>,
     }
     let mut raw_repos: Vec<RawRepo> = Vec::new();
 
@@ -176,10 +180,12 @@ pub fn discover_repos(root: &Path, max_depth: usize, momentum: &[Momentum]) -> P
         let targets_path = dir.join("bullseye.yaml");
         if targets_path.is_file() {
             match summarize_repo_raw(&dir, &targets_path, &momentum_map) {
-                Ok(summary) => raw_repos.push(RawRepo { summary }),
+                Ok((summary, values)) => raw_repos.push(RawRepo { summary, values }),
                 Err(warning) => scan.warnings.push(warning),
             }
-            continue;
+            // A ledger does not end the walk. A monorepo keeps another
+            // ledger in a crate; skipping the descent omitted it with
+            // no warning (defect hunt 2026-11-20 #15).
         }
 
         if depth < max_depth
@@ -223,10 +229,9 @@ pub fn discover_repos(root: &Path, max_depth: usize, momentum: &[Momentum]) -> P
     let target_value_lookup: std::collections::HashMap<(String, String), f64> = raw_repos
         .iter()
         .flat_map(|r| {
-            r.summary
-                .frontier_targets
+            r.values
                 .iter()
-                .map(move |ft| ((r.summary.repo.clone(), ft.id.clone()), ft.value))
+                .map(|(id, value)| ((r.summary.repo.clone(), id.clone()), *value))
         })
         .collect();
 
@@ -251,15 +256,18 @@ pub fn discover_repos(root: &Path, max_depth: usize, momentum: &[Momentum]) -> P
                     // specific target, look it up. Otherwise (capability
                     // reference or unresolvable), use a default boost
                     // equivalent to enabling a value-5 target.
-                    let resolved_value = edge_ref
-                        .edge
-                        .target
-                        .as_ref()
-                        .and_then(|tid| {
+                    // A named target uses its value, or 0 when that id is
+                    // missing or achieved. 5 is only the capability edge
+                    // that names no target. The old lookup was frontier
+                    // targets only, so a blocked T9 of value 13 fell
+                    // through to 5 and the boost was 2.25 (defect hunt #17).
+                    let resolved_value = match edge_ref.edge.target.as_ref() {
+                        None => 5.0,
+                        Some(tid) => {
                             let key = (edge_ref.edge.repo.clone(), tid.clone());
-                            target_value_lookup.get(&key).copied()
-                        })
-                        .unwrap_or(5.0);
+                            target_value_lookup.get(&key).copied().unwrap_or(0.0)
+                        }
+                    };
                     downstream_value_sum += resolved_value;
                 }
             }
@@ -346,7 +354,7 @@ fn summarize_repo_raw(
     repo_root: &Path,
     targets_path: &Path,
     momentum_map: &std::collections::HashMap<&str, f64>,
-) -> Result<RepoSummary, RepoWarning> {
+) -> Result<(RepoSummary, Vec<(String, f64)>), RepoWarning> {
     let file: TargetsFile = match store::load(targets_path) {
         Ok(f) => f,
         Err(store::LoadError::VersionTooNew {
@@ -428,17 +436,32 @@ fn summarize_repo_raw(
         })
         .collect();
 
-    Ok(RepoSummary {
-        repo: repo_name_from_path(repo_root),
-        path: repo_root.to_path_buf(),
-        active: active_count,
-        frontier: frontier_named.len(),
-        achieved: achieved_count,
-        wsjf_score: 0.0, // pass 2
-        frontier_targets: frontier_named,
-        cross_depends,
-        cross_enables,
-    })
+    let values = file
+        .targets
+        .iter()
+        .map(|(id, target)| {
+            let value = if target.status == crate::schema::Status::Achieved {
+                0.0
+            } else {
+                target.value
+            };
+            (id.clone(), value)
+        })
+        .collect();
+    Ok((
+        RepoSummary {
+            repo: repo_name_from_path(repo_root),
+            path: repo_root.to_path_buf(),
+            active: active_count,
+            frontier: frontier_named.len(),
+            achieved: achieved_count,
+            wsjf_score: 0.0, // pass 2
+            frontier_targets: frontier_named,
+            cross_depends,
+            cross_enables,
+        },
+        values,
+    ))
 }
 
 /// Format a portfolio summary for agent consumption.

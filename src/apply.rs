@@ -1000,6 +1000,9 @@ pub fn apply_with_gate(
             refuse_non_finite(&id, "value", value)?;
             let cost = frag.cost.unwrap_or(0.0);
             refuse_non_finite(&id, "cost", cost)?;
+            if let Some(actual) = frag.actual_cost {
+                refuse_non_finite(&id, "actual_cost", actual)?;
+            }
             let initial_context = context_for_create(&id, frag)?;
             let mut target = Target {
                 name,
@@ -1074,6 +1077,7 @@ pub fn apply_with_gate(
                 target.cost = v;
             }
             if let Some(v) = frag.actual_cost {
+                refuse_non_finite(&id, "actual_cost", v)?;
                 target.actual_cost = Some(v);
             }
             if let Some(v) = &frag.acceptance {

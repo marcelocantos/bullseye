@@ -29,6 +29,7 @@ use std::time::Duration;
 
 thread_local! {
     static FORCE_GIT_LOG_TIMEOUT: Cell<bool> = const { Cell::new(false) };
+    static GIT_QUERY_TIMEOUT_OVERRIDE: Cell<Option<Duration>> = const { Cell::new(None) };
 }
 
 /// Test hook: the next `git log` on this thread fails as a timeout.
@@ -36,6 +37,20 @@ thread_local! {
 /// suites cannot pick up a sleeping `git` (Fable F6).
 pub fn force_git_log_timeout_for_tests(on: bool) {
     FORCE_GIT_LOG_TIMEOUT.with(|c| c.set(on));
+}
+
+/// Test hook: the deadline [`git_query_detailed`] and [`git_run_detailed`]
+/// honour on this thread. `None` keeps the duration the caller passed.
+/// Production stays on [`GIT_QUERY_TIMEOUT`]; the suite uses a short
+/// override so a wedged git proves the bound without waiting out 30s.
+pub fn set_git_query_timeout_for_tests(timeout: Option<Duration>) {
+    GIT_QUERY_TIMEOUT_OVERRIDE.with(|c| c.set(timeout));
+}
+
+fn query_timeout(requested: Duration) -> Duration {
+    GIT_QUERY_TIMEOUT_OVERRIDE
+        .with(Cell::get)
+        .unwrap_or(requested)
 }
 
 /// Wall-clock bound for a read-only git query. Nothing here runs hooks
@@ -207,6 +222,7 @@ pub fn git_query_detailed(
     args: &[&str],
     timeout: Duration,
 ) -> Result<String, GitQueryError> {
+    let timeout = query_timeout(timeout);
     if args.contains(&"log") && FORCE_GIT_LOG_TIMEOUT.with(Cell::get) {
         return Err(GitQueryError::Failed(
             "timed out after 30s and was killed".into(),
@@ -265,6 +281,7 @@ pub fn git_run_detailed(
     args: &[&str],
     timeout: Duration,
 ) -> Result<String, GitQueryError> {
+    let timeout = query_timeout(timeout);
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args);
     for (key, value) in extra_env {
@@ -302,6 +319,11 @@ pub fn git_hash_object(
     content: &[u8],
     timeout: Duration,
 ) -> Result<String, GitQueryError> {
+    // The copy moves onto the waiter. The caller must arm `recv_timeout`
+    // before any write: a child that does not read stdin blocks `write_all`
+    // once the payload exceeds the pipe, and that block used to sit in
+    // front of the deadline (defect hunt 2026-11-20 #10).
+    let content = content.to_vec();
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(dir)
@@ -318,14 +340,17 @@ pub fn git_hash_object(
         .spawn()
         .map_err(|e| GitQueryError::Failed(e.to_string()))?;
     let pid = child.id();
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        stdin
-            .write_all(content)
-            .map_err(|e| GitQueryError::Failed(e.to_string()))?;
-    }
+    let stdin = child.stdin.take();
     let (tx, rx) = mpsc::channel();
     let waiter = std::thread::spawn(move || {
+        if let Some(mut stdin) = stdin {
+            use std::io::Write;
+            // Dropping stdin is the EOF `hash-object --stdin` waits for.
+            // A write error (the child exited, or the timeout killed it)
+            // still has to reach `wait_with_output` so the child is reaped.
+            let _ = stdin.write_all(&content);
+            drop(stdin);
+        }
         let _ = tx.send(child.wait_with_output());
     });
     match rx.recv_timeout(timeout) {

@@ -146,7 +146,12 @@ pub fn ref_tip(repo: &Path, ref_name: &str) -> Result<String, WriteError> {
         .map_err(git_err)
 }
 
-/// One attempt: stage `ledger_bytes` at [`LEDGER_PATH`] and move `ref_name`.
+/// One attempt: stage `ledger_bytes` at `ledger_path` and move `ref_name`.
+///
+/// `ledger_path` is relative to the repository root (`bullseye.yaml`, or
+/// `sub/bullseye.yaml` for a nested ledger). Staging always at
+/// [`LEDGER_PATH`] wrote a nested ledger onto the root path and then
+/// checked the real path back out unchanged (defect hunt 2026-11-20 #4).
 ///
 /// `index_file` must be a worker-owned `GIT_INDEX_FILE` path (not the shared
 /// worktree index). The file is created on first use and may be reused across
@@ -154,19 +159,72 @@ pub fn ref_tip(repo: &Path, ref_name: &str) -> Result<String, WriteError> {
 pub fn write_ledger_at_ref(
     repo: &Path,
     ref_name: &str,
+    ledger_path: &str,
     ledger_bytes: &[u8],
     message: &str,
     index_file: &Path,
 ) -> Result<WriteResult, WriteError> {
-    crate::call_scope::refuse_write_if_abandoned().map_err(WriteError::Git)?;
     let parent = ref_tip(repo, ref_name)?;
+    write_ledger_at_parent(
+        repo,
+        ref_name,
+        ledger_path,
+        ledger_bytes,
+        message,
+        index_file,
+        &parent,
+    )
+}
+
+/// Persist a mutation against the exact commit whose ledger it parsed.
+/// Sampling the ref again here could bless stale bytes with a newer parent.
+pub(crate) fn write_ledger_snapshot(
+    repo: &Path,
+    ref_name: &str,
+    ledger_path: &str,
+    ledger_bytes: &[u8],
+    parent: &str,
+) -> Result<WriteResult, WriteError> {
+    let index_file = private_index_path(repo)?;
+    write_ledger_at_parent(
+        repo,
+        ref_name,
+        ledger_path,
+        ledger_bytes,
+        "bullseye: ledger mutation",
+        &index_file,
+        parent,
+    )
+}
+
+fn write_ledger_at_parent(
+    repo: &Path,
+    ref_name: &str,
+    ledger_path: &str,
+    ledger_bytes: &[u8],
+    message: &str,
+    index_file: &Path,
+    parent: &str,
+) -> Result<WriteResult, WriteError> {
+    crate::call_scope::refuse_write_if_abandoned().map_err(WriteError::Git)?;
     let index_env = [("GIT_INDEX_FILE", index_path(index_file))];
 
-    git_run_detailed(repo, &index_env, &["read-tree", &parent], GIT_QUERY_TIMEOUT)
+    git_run_detailed(repo, &index_env, &["read-tree", parent], GIT_QUERY_TIMEOUT)
         .map_err(git_err)?;
 
+    if ledger_path.is_empty()
+        || ledger_path.starts_with('/')
+        || ledger_path
+            .split(['/', '\\'])
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        || ledger_path.contains([',', '\n', '\0'])
+    {
+        return Err(WriteError::Git(format!(
+            "ledger path cannot be staged: {ledger_path}"
+        )));
+    }
     let blob = git_hash_object(repo, ledger_bytes, GIT_QUERY_TIMEOUT).map_err(git_err)?;
-    let cacheinfo = format!("100644,{blob},{LEDGER_PATH}");
+    let cacheinfo = format!("100644,{blob},{ledger_path}");
     git_run_detailed(
         repo,
         &index_env,
@@ -183,7 +241,7 @@ pub fn write_ledger_at_ref(
     let commit = git_run_detailed(
         repo,
         &index_env,
-        &["commit-tree", &tree, "-p", &parent, "-m", message],
+        &["commit-tree", &tree, "-p", parent, "-m", message],
         GIT_QUERY_TIMEOUT,
     )
     .map_err(git_err)?
@@ -193,52 +251,67 @@ pub fn write_ledger_at_ref(
     // Expected-old CAS via update-ref (same guarantee as --stdin old-value line).
     // The preceding git processes may have stalled past the call deadline.
     crate::call_scope::refuse_write_if_abandoned().map_err(WriteError::Git)?;
-    match cas_update_ref(repo, ref_name, &commit, &parent) {
+    match cas_update_ref(repo, ref_name, &commit, parent) {
         Ok(()) => Ok(WriteResult {
             commit_sha: commit,
-            parent_sha: parent,
+            parent_sha: parent.to_string(),
         }),
         Err(WriteError::Conflict) => Err(WriteError::Conflict),
         Err(e) => Err(e),
     }
 }
 
-/// Retry `write_ledger_at_ref` on [`WriteError::Conflict`] up to `max_attempts`.
+/// Write `ledger_bytes` once.
+///
+/// A [`WriteError::Conflict`] means the ref moved after this snapshot
+/// was read. Replaying the same bytes would commit them on top of the
+/// winner and drop whatever that commit changed (defect hunt
+/// 2026-11-20 #2). The caller re-reads the new tip and re-applies.
+/// `max_attempts` is retained for callers that already pass a bound;
+/// a value above one does not replay a stale snapshot. Zero attempts
+/// is an error.
 pub fn write_ledger_at_ref_with_retry(
     repo: &Path,
     ref_name: &str,
+    ledger_path: &str,
     ledger_bytes: &[u8],
     message: &str,
     max_attempts: usize,
 ) -> Result<WriteResult, WriteError> {
-    let index_file = private_index_path(repo);
-    let mut last_conflict = false;
-    for attempt in 0..max_attempts {
-        match write_ledger_at_ref(repo, ref_name, ledger_bytes, message, &index_file) {
-            Ok(r) => return Ok(r),
-            Err(WriteError::Conflict) => {
-                last_conflict = true;
-                if attempt + 1 == max_attempts {
-                    break;
-                }
-            }
-            Err(e) => return Err(e),
-        }
+    if max_attempts == 0 {
+        return Err(WriteError::Git("write exhausted without attempt".into()));
     }
-    if last_conflict {
-        Err(WriteError::Conflict)
-    } else {
-        Err(WriteError::Git("write exhausted without attempt".into()))
-    }
+    let index_file = private_index_path(repo)?;
+    write_ledger_at_ref(
+        repo,
+        ref_name,
+        ledger_path,
+        ledger_bytes,
+        message,
+        &index_file,
+    )
 }
 
 /// One private index per `write_ledger_at_ref_with_retry` call so concurrent
 /// writers in the same process never fight over the same `GIT_INDEX_FILE`.
-fn private_index_path(repo: &Path) -> PathBuf {
+///
+/// The directory is `git rev-parse --absolute-git-dir`. In a linked
+/// worktree `repo/.git` is a file, and creating the index lock there
+/// fails with "Not a directory" (defect hunt 2026-11-20 #20).
+fn private_index_path(repo: &Path) -> Result<PathBuf, WriteError> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-    repo.join(".git")
-        .join(format!("index-commit-mode-{}-{}", std::process::id(), seq))
+    let git_dir = git_query_detailed(
+        repo,
+        &["rev-parse", "--absolute-git-dir"],
+        GIT_QUERY_TIMEOUT,
+    )
+    .map_err(git_err)?;
+    Ok(PathBuf::from(git_dir.trim()).join(format!(
+        "index-commit-mode-{}-{}",
+        std::process::id(),
+        seq
+    )))
 }
 
 fn index_path(index_file: &Path) -> &str {

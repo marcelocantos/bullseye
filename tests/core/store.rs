@@ -1001,6 +1001,7 @@ fn abandoned_commit_mode_cannot_advance_the_ref() {
         bullseye::commit_mode::write_ledger_at_ref_with_retry(
             dir.path(),
             "refs/heads/master",
+            bullseye::commit_mode::LEDGER_PATH,
             bytes.as_bytes(),
             "late",
             1,

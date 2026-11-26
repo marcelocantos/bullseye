@@ -265,12 +265,24 @@ targets:
     assert_eq!(r.cross_enables[0].edge.repo, "marcelocantos/targets");
     assert_eq!(r.cross_enables[0].edge.target.as_deref(), Some("T1.4"));
 
-    // Priority boost: T1 (cross-enabler, v=3) ranks above T2 (plain, v=8).
+    // T1.4 is not in this scan. A named id that was not scanned
+    // contributes 0, not the capability fallback of 5 (defect hunt #17),
+    // so T2 (v=8, c=3) ranks above T1 (v=3, c=2, boost 1).
+    let t1 = r
+        .frontier_targets
+        .iter()
+        .find(|ft| ft.id == "T1")
+        .expect("T1 on the frontier");
+    assert!(
+        (t1.enabler_boost - 1.0).abs() < 1e-9,
+        "missing T1.4 must not use the value-5 fallback, boost {}",
+        t1.enabler_boost
+    );
     let ids: Vec<&str> = r.frontier_targets.iter().map(|ft| ft.id.as_str()).collect();
     assert_eq!(
         ids,
-        vec!["T1", "T2"],
-        "cross-enabler T1 should sort above plain T2 despite lower value"
+        vec!["T2", "T1"],
+        "a named downstream id that was not scanned must not boost T1 above T2"
     );
 
     // And format_portfolio surfaces both the edge and the boost.

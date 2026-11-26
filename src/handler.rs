@@ -1529,13 +1529,14 @@ pub fn handle_subdivide(t: crate::tools::SubdivideTool) -> ToolResult {
             // Invalid reasons are still refused by ops before any mutation.
             // Leave their validation there to preserve structural diagnostics
             // (such as an empty tail) that precede the reason requirement.
-            retire_reason
+            // Cloned because a commit-mode conflict re-runs this closure.
+            retire_reason.clone()
         };
         ops::subdivide(
             file,
             &t.parent,
             mode,
-            child_specs,
+            child_specs.clone(),
             retire_reason.as_deref(),
             tail.as_deref(),
             historical,

@@ -65,30 +65,27 @@ fn cache_evicted_after_save() {
 
 #[test]
 fn cache_fallback_to_stale_on_reparse_failure() {
-    // If the file becomes temporarily unreadable after the first successful
-    // parse, the last valid cached copy is served rather than propagating
-    // the I/O error (simulating a mid-edit state).
+    // A parse failure is the file. Overwriting a cached ledger with text
+    // that has no hash line used to return the cached copy (🎯T13). That
+    // is the same fallback conflict markers take, so the error is returned
+    // (defect hunt 2026-11-20 #8).
     use std::io::Write;
 
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("bullseye.yaml");
     write_yaml(&path, "Good state");
 
-    // Prime the cache with a successful parse.
     let good = store::load(&path).unwrap();
     assert_eq!(good.targets["T1"].name, "Good state");
 
-    // Overwrite with invalid YAML to simulate a mid-edit state.
-    // Sleep briefly to ensure a new mtime on coarse-grained filesystems.
     std::thread::sleep(std::time::Duration::from_millis(10));
     writeln!(std::fs::File::create(&path).unwrap(), "not: valid: yaml: [").unwrap();
 
-    // The load must succeed by serving the stale cached copy rather than
-    // propagating the parse error.
-    let fallback = store::load(&path).unwrap();
-    assert_eq!(
-        fallback.targets["T1"].name, "Good state",
-        "expected stale cache fallback on parse failure"
+    let err = store::load(&path).expect_err("a broken file is not the cached ledger");
+    let message = err.to_string();
+    assert!(
+        message.contains("parse") || message.contains("yaml"),
+        "{message}"
     );
 }
 

@@ -719,9 +719,62 @@ fn format_target_parse_error(id: &str, err: &serde_yaml_ng::Error) -> String {
     raw.strip_prefix(&prefix).map(str::to_string).unwrap_or(raw)
 }
 
+/// A `schema_version` that is present and not a non-negative integer.
+///
+/// `probe_schema_version` deserializes `Option<u32>`. A float fails that
+/// probe, the probe returns `Ok`, and the tolerant path's `as_u64` is
+/// `None`, so `finish_parsed_file` fills in `CURRENT_SCHEMA_VERSION`
+/// (defect hunt 2026-11-20 #9). Whole-number floats above the supported
+/// version are `VersionTooNew`. Every other non-integer is a parse error.
+/// Both return before the tolerant fallback, which would otherwise accept
+/// the file.
+fn refuse_non_integer_schema_version(content: &str, path: &Path) -> Result<(), LoadError> {
+    let Ok(root) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(content) else {
+        return Ok(());
+    };
+    let Some(mapping) = root.as_mapping() else {
+        return Ok(());
+    };
+    let Some(node) = mapping.get(serde_yaml_ng::Value::from("schema_version")) else {
+        return Ok(());
+    };
+    if node.as_u64().is_some() {
+        return Ok(());
+    }
+    // `as_f64` is also `Some` for integers. `is_f64` is the float spelling.
+    if node.is_f64()
+        && let Some(value) = node.as_f64()
+        && let Some(found) = whole_schema_version(value)
+        && found > CURRENT_SCHEMA_VERSION
+    {
+        return Err(LoadError::VersionTooNew {
+            found,
+            supported: CURRENT_SCHEMA_VERSION,
+            path: path.to_path_buf(),
+        });
+    }
+    Err(LoadError::Parse(format!(
+        "failed to parse {}: schema_version must be an integer",
+        path.display()
+    )))
+}
+
+/// `8.0` and `1e2` are YAML floats. A finite value that is an exact `u32`
+/// is that integer; a fraction, a NaN, or an infinity is not.
+fn whole_schema_version(value: f64) -> Option<u32> {
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let whole = value as u64;
+    if whole > u32::MAX as u64 || (whole as f64) != value {
+        return None;
+    }
+    Some(whole as u32)
+}
+
 /// Parse YAML text into a [`TargetsFile`], applying in-memory migrations
 /// but **not** status-scoped self-heal (🎯T82).
-fn parse_targets_content(content: &str, path: &Path) -> Result<TargetsFile, LoadError> {
+pub(crate) fn parse_targets_content(content: &str, path: &Path) -> Result<TargetsFile, LoadError> {
     // Version check BEFORE full deserialization (🎯T86).
     //
     // Order is the whole point. A too-new ledger will also fail to
@@ -730,6 +783,9 @@ fn parse_targets_content(content: &str, path: &Path) -> Result<TargetsFile, Load
     // variant of untagged enum Check` instead of "upgrade bullseye".
     // Both are failures; only one tells the reader what to do.
     //
+    // A non-integer `schema_version` never reaches that probe. Returning
+    // here also keeps a `Parse` from falling through to the tolerant path.
+    refuse_non_integer_schema_version(content, path)?;
     match parse_targets_content_strict(content, path) {
         Ok(file) => Ok(file),
         Err(LoadError::Parse(_)) => parse_targets_content_tolerant(content, path),
@@ -793,13 +849,13 @@ pub(crate) fn targets_differing(
 /// without re-reading the file. When the mtime changes (file was modified) the
 /// cache entry is refreshed.
 ///
-/// **Failure fallback**: if a re-parse fails (e.g. the file is mid-edit and
-/// temporarily malformed), the last valid cached state is returned instead of
-/// propagating the error. The parse failure is noted in the returned value via
-/// a unit error surface — callers that need to distinguish "stale cached"
-/// from "freshly parsed" can inspect the returned `Ok`. For
-/// [`LoadError::VersionTooNew`] (a hard binary incompatibility), the error is
-/// always propagated even when a cached copy is available.
+/// **Failure fallback**: a re-parse error is returned unless the file is
+/// unchanged since the cached parse. Unchanged means the hash line is
+/// present and equals the cached hash, and the length and mtime match.
+/// A missing hash line, or a body edit that leaves the hash line in place
+/// (conflict markers), is the file on disk (defect hunt 2026-11-20 #8).
+/// [`LoadError::VersionTooNew`] and duplicate target keys are always
+/// propagated.
 ///
 /// Thread safety is provided by a process-global `std::sync::Mutex`. The lock
 /// is never held while doing I/O; only HashMap lookups and insertions happen
@@ -890,22 +946,27 @@ pub fn load(path: &Path) -> Result<TargetsFile, LoadError> {
             Err(LoadError::Parse(message))
         }
         Err(e) => {
-            // Soft error (I/O or parse failure). If we have a cached copy whose
-            // stamped hash still matches what is on disk, serve it so the caller
-            // keeps working while the file is mid-edit. If the hash moved, the
-            // cache is stale — surface the parse error instead (🎯T96).
+            // Serve the cached copy only when this parse failed on the same
+            // bytes: the hash line is present and equals the cached hash,
+            // and length and mtime match. A missing hash line used to take
+            // this path (🎯T13). So did a body edit that leaves the hash
+            // line alone — conflict markers change the length, the
+            // freshness check misses, and the old fallback returned the
+            // clean snapshot (defect hunt 2026-11-20 #8).
             let disk_hash = read_disk_content_hash_line(path);
+            let disk_len = std::fs::metadata(path).ok().map(|meta| meta.len());
+            let disk_mtime = file_mtime(path);
             let guard = PARSE_CACHE.lock().expect("parse cache mutex poisoned");
             if let Some(cache) = guard.as_ref()
                 && let Some(entry) = cache.get(&key)
             {
-                match disk_hash {
-                    None => return Ok(entry.file.clone()),
-                    Some(h) if h == entry.content_hash => return Ok(entry.file.clone()),
-                    Some(_) => {}
+                let hash_ok = disk_hash.as_deref() == Some(entry.content_hash.as_str());
+                let len_ok = disk_len == Some(entry.file_len);
+                let mtime_ok = disk_mtime == Some(entry.mtime);
+                if hash_ok && len_ok && mtime_ok {
+                    return Ok(entry.file.clone());
                 }
             }
-            // No cached copy — propagate the error.
             Err(e)
         }
     }
@@ -939,7 +1000,12 @@ pub fn save(path: &Path, file: &TargetsFile) -> Result<(), String> {
     let content = render_file_text(file)?;
     crate::call_scope::refuse_write_if_abandoned()?;
 
-    let parent = path
+    // `persist` renames onto `path`. Rename onto a symlink replaces the
+    // symlink and leaves the old target untouched (defect hunt 2026-11-20
+    // #18). Write the canonical target when the path is a symlink that
+    // stays inside its parent directory.
+    let dest = ledger_write_path(path)?;
+    let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
@@ -953,17 +1019,55 @@ pub fn save(path: &Path, file: &TargetsFile) -> Result<(), String> {
         .map_err(|e| format!("failed to fsync tempfile: {e}"))?;
     // Tempfile creation, writing and fsync may have outlived the caller.
     crate::call_scope::refuse_write_if_abandoned()?;
-    tmp.persist(path).map_err(|e| {
+    tmp.persist(&dest).map_err(|e| {
         format!(
             "failed to rename tempfile to {}: {}",
-            path.display(),
+            dest.display(),
             e.error
         )
     })?;
 
     // Evict stale cache entry so the next load re-parses the written file.
     evict_cache(path);
+    if dest != path {
+        evict_cache(&dest);
+    }
     Ok(())
+}
+
+/// Where [`save`] renames the new bytes. A regular file or a missing
+/// path is written in place. A symlink is followed when its target
+/// stays inside the symlink's parent directory; a link that points
+/// outside that directory is refused.
+fn ledger_write_path(path: &Path) -> Result<PathBuf, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(path.to_path_buf()),
+        Err(err) => {
+            return Err(format!("failed to stat {}: {err}", path.display()));
+        }
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(path.to_path_buf());
+    }
+    let target = path
+        .canonicalize()
+        .map_err(|err| format!("failed to resolve ledger symlink {}: {err}", path.display()))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = parent
+        .canonicalize()
+        .map_err(|err| format!("failed to resolve {}: {err}", parent.display()))?;
+    if !target.starts_with(&parent) {
+        return Err(format!(
+            "refuses to write ledger symlink {} because it points outside {}",
+            path.display(),
+            parent.display()
+        ));
+    }
+    Ok(target)
 }
 
 /// Lockfile path for the project directory containing `yaml`.
@@ -978,13 +1082,18 @@ pub fn save(path: &Path, file: &TargetsFile) -> Result<(), String> {
 /// - Renames of the project directory — moving a directory rewrites
 ///   the dir entry in its parent but keeps the directory's own inode.
 ///
-/// The lock root lives under [`std::env::temp_dir`] (on macOS:
-/// per-user `$TMPDIR` like `/var/folders/.../T/`; on Linux: `/tmp`) so
-/// stale locks self-clear on reboot, no cleanup machinery is required,
-/// and no project directory ever accumulates a `.yaml.lock` artefact.
-/// See 🎯T18 / 🎯T19.
+/// The lock root lives under [`stable_user_temp_dir`] (on macOS the
+/// Darwin user temp dir from `confstr`, not `$TMPDIR`; on other Unix
+/// `/tmp`) so stale locks self-clear on reboot, no cleanup machinery
+/// is required, and no project directory ever accumulates a
+/// `.yaml.lock` artefact. `TMPDIR` is ignored: two processes with
+/// different values must still take the same flock (defect hunt
+/// 2026-11-20 #1). See 🎯T18 / 🎯T19.
 fn lock_path_for(yaml: &Path) -> Result<PathBuf, MutationError> {
-    let parent = yaml.parent().unwrap_or(Path::new("."));
+    // `save` follows a ledger-file symlink. Lock its destination's parent
+    // too, so an alias and a direct writer cannot acquire different flocks.
+    let dest = ledger_write_path(yaml).map_err(MutationError::LockIo)?;
+    let parent = dest.parent().unwrap_or(Path::new("."));
     let canonical = parent
         .canonicalize()
         .map_err(|e| MutationError::LockIo(format!("canonicalize {}: {e}", parent.display())))?;
@@ -996,7 +1105,44 @@ fn lock_path_for(yaml: &Path) -> Result<PathBuf, MutationError> {
 /// use; missing-dir startup is not an error since `acquire_lock`
 /// `mkdir -p`s the parent before opening.
 fn lock_root() -> PathBuf {
-    std::env::temp_dir().join("bullseye").join("locks")
+    stable_user_temp_dir().join("bullseye").join("locks")
+}
+
+/// Temporary directory shared by every bullseye process of this user,
+/// independent of `TMPDIR` / [`std::env::temp_dir`].
+fn stable_user_temp_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        // `_CS_DARWIN_USER_TEMP_DIR` is the per-user directory Darwin
+        // assigns (the usual value of `TMPDIR`). Reading it from the
+        // kernel rather than the environment means a caller who points
+        // `TMPDIR` elsewhere still locks in the same place.
+        let mut buf = vec![0u8; 1024];
+        let needed = unsafe {
+            libc::confstr(
+                libc::_CS_DARWIN_USER_TEMP_DIR,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+            )
+        };
+        if needed > 1 && needed <= buf.len() {
+            buf.truncate(needed - 1);
+            if let Ok(path) = String::from_utf8(buf) {
+                let path = PathBuf::from(path);
+                if path.is_absolute() {
+                    return path;
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        return std::env::temp_dir();
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/tmp")
+    }
 }
 
 /// Stable key identifying the project directory at `dir`. On Unix,
@@ -1024,22 +1170,14 @@ fn directory_lock_key(dir: &Path) -> Result<String, MutationError> {
 }
 
 /// Snapshot of on-disk ledger identity for CAS inside [`with_locked_mutation`].
-/// Prefer the stamped `content_hash` line; fall back to `(mtime, len)` for
-/// legacy files without a hash banner.
+///
+/// SHA-256 of the raw file bytes. The banner's `content_hash` line is
+/// not enough: an editor can change the body and leave that line in
+/// place, and the mutation would then rename over the edit (defect
+/// hunt 2026-11-20 #3).
 fn file_stamp(path: &Path) -> Option<String> {
-    if let Some(h) = read_disk_content_hash_line(path) {
-        return Some(h);
-    }
-    let md = std::fs::metadata(path).ok()?;
-    Some(format!(
-        "mtime-len:{}:{}",
-        md.modified()
-            .ok()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs(),
-        md.len()
-    ))
+    let bytes = std::fs::read(path).ok()?;
+    Some(hex_encode(&Sha256::digest(&bytes)))
 }
 
 /// Structured error from [`with_locked_mutation`]. Each variant names
@@ -1056,7 +1194,7 @@ pub enum MutationError {
     LockIo(String),
     /// Reading `bullseye.yaml` failed (propagates [`LoadError`]).
     Load(LoadError),
-    /// The yaml's `(mtime, len)` changed between our read and our
+    /// The yaml's raw bytes changed between our read and our
     /// write, despite us holding the flock — means a non-flock-aware
     /// writer (editor, script) modified the file in the window.
     Conflict { path: PathBuf },
@@ -1145,9 +1283,10 @@ impl From<MutationError> for String {
 ///
 /// Steps, in order:
 /// 1. Open (creating if necessary) the sentinel from [`lock_path_for`]:
-///    `std::env::temp_dir()/bullseye/locks/<key>.lock`, where `<key>`
+///    `<stable user temp>/bullseye/locks/<key>.lock`, where `<key>`
 ///    identifies the canonicalised yaml parent directory (Unix: hex
-///    `(dev_t, ino_t)`; Windows: canonical-path hash).
+///    `(dev_t, ino_t)`; Windows: canonical-path hash). The temp root
+///    ignores `TMPDIR` so two processes still share one flock.
 /// 2. Acquire an exclusive advisory lock via `std::fs::File::try_lock`
 ///    (stable since Rust 1.89 — no external crate needed; was `fs2`,
 ///    now unmaintained, see 🎯T74.9). On POSIX this is `flock(2)
@@ -1158,19 +1297,20 @@ impl From<MutationError> for String {
 ///    cache. The cache is fine for read-only tools but must not be
 ///    trusted inside a mutation — another process may have written
 ///    since we last loaded.
-/// 4. Record `(mtime, len)` for the CAS check.
+/// 4. Hash the raw on-disk bytes for the CAS check.
 /// 5. Call the closure with a mutable reference to the freshly-parsed
 ///    [`TargetsFile`]. If it returns `Err`, abort without writing.
-/// 6. Re-stat the file. If `(mtime, len)` changed, another writer
+/// 6. Hash the raw bytes again. If they differ, another writer
 ///    (outside our flock — so, an editor or script) raced us; return
-///    [`MutationError::Conflict`] without clobbering.
+///    [`MutationError::Conflict`] without clobbering. A body edit that
+///    keeps the `content_hash` banner still differs.
 /// 7. Serialise and write back atomically via [`save`], which evicts
 ///    the parse cache on success.
 /// 8. Drop the lockfile handle, releasing the flock.
 ///
 /// The lockfile is never removed — it's a 0-byte sentinel whose
 /// entire purpose is to be a stable flock anchor. Lockfiles live under
-/// [`std::env::temp_dir`] keyed by the project directory's inode (see
+/// [`stable_user_temp_dir`] keyed by the project directory's inode (see
 /// [`lock_path_for`]), so the project directory itself stays clean.
 /// Open the lockfile for `yaml_path` and acquire an exclusive advisory
 /// lock, waiting up to [`LOCK_WAIT`] for contention to clear. Returns
@@ -1252,19 +1392,37 @@ fn integration_parent_sha(path: &Path) -> Result<String, MutationError> {
 }
 
 /// Persist mutated ledger bytes: working-tree save (default) or ref CAS (commit mode).
-fn persist_locked_targets(path: &Path, file: &TargetsFile) -> Result<(), MutationError> {
+fn persist_locked_targets(
+    path: &Path,
+    file: &TargetsFile,
+    parent: Option<&str>,
+) -> Result<(), MutationError> {
     if persist_enabled_for(path) {
         let repo = git_toplevel_for_ledger(path)?;
         let bytes = render_file_text(file).map_err(MutationError::Save)?;
         crate::call_scope::refuse_write_if_abandoned().map_err(MutationError::Save)?;
         let ref_name = integration_ref_name();
-        match crate::commit_mode::write_ledger_at_ref_with_retry(
-            &repo,
-            &ref_name,
-            bytes.as_bytes(),
-            "bullseye: ledger mutation",
-            PERSIST_CONFLICT_ATTEMPTS,
-        ) {
+        let rel = crate::commit_mode::ledger_relpath(&repo, path)
+            .map_err(|e| MutationError::Save(e.to_string()))?;
+        let result = if let Some(parent) = parent {
+            crate::commit_mode::write_ledger_snapshot(
+                &repo,
+                &ref_name,
+                &rel,
+                bytes.as_bytes(),
+                parent,
+            )
+        } else {
+            crate::commit_mode::write_ledger_at_ref_with_retry(
+                &repo,
+                &ref_name,
+                &rel,
+                bytes.as_bytes(),
+                "bullseye: ledger mutation",
+                PERSIST_CONFLICT_ATTEMPTS,
+            )
+        };
+        match result {
             Ok(_) => {
                 crate::commit_mode::refresh_worktree_ledger(&repo, &ref_name, path)
                     .map_err(|e| MutationError::Save(e.to_string()))?;
@@ -1298,7 +1456,7 @@ fn persist_locked_targets(path: &Path, file: &TargetsFile) -> Result<(), Mutatio
 /// exist (import creates the shadow directory beforehand).
 pub fn with_locked_write(path: &Path, file: &TargetsFile) -> Result<(), MutationError> {
     let _lock = acquire_lock(path)?;
-    persist_locked_targets(path, file)?;
+    persist_locked_targets(path, file, None)?;
     Ok(())
 }
 
@@ -1343,44 +1501,71 @@ pub fn with_locked_raw_ledger_write(
     Ok(())
 }
 
-pub fn with_locked_mutation<F, T, E>(path: &Path, f: F) -> Result<T, MutationError>
+pub fn with_locked_mutation<F, T, E>(path: &Path, mut f: F) -> Result<T, MutationError>
 where
-    F: FnOnce(&mut TargetsFile) -> Result<T, E>,
+    F: FnMut(&mut TargetsFile) -> Result<T, E>,
     E: Into<CodedError>,
 {
     let _lock = acquire_lock(path)?;
 
     // --- Critical section: flock held. ---
-    let mut file = parse_file_raw(path).map_err(MutationError::Load)?;
-    let commit_mode = persist_enabled_for(path);
-    let parent_before = if commit_mode {
-        Some(integration_parent_sha(path)?)
-    } else {
-        None
-    };
-    let stamp_before = if commit_mode { None } else { file_stamp(path) };
+    // Commit mode can lose the update-ref race after the snapshot was
+    // rendered. Re-read the new tip and run the closure again. Replaying
+    // the already-rendered bytes would drop the commit that won (defect
+    // hunt 2026-11-20 #2). A worktree stamp mismatch is not retried:
+    // that is an editor who is not going through this lock, and the
+    // closure must not rename over their bytes.
+    for attempt in 0..PERSIST_CONFLICT_ATTEMPTS {
+        let commit_mode = persist_enabled_for(path);
+        let parent_before = if commit_mode {
+            Some(integration_parent_sha(path)?)
+        } else {
+            None
+        };
+        // Pin the read and the eventual update-ref CAS to one commit.
+        // A ref move during `git show` or between validation and staging
+        // must cause a retry, never give stale bytes a newer parent.
+        let mut file = if let Some(parent) = parent_before.as_deref() {
+            let repo = git_toplevel_for_ledger(path)?;
+            let text = crate::commit_mode::read_ledger_at_ref(&repo, parent, path)
+                .map_err(|e| MutationError::Save(e.to_string()))?;
+            parse_targets_content(&text, path).map_err(MutationError::Load)?
+        } else {
+            parse_file_raw(path).map_err(MutationError::Load)?
+        };
+        let stamp_before = if commit_mode { None } else { file_stamp(path) };
 
-    let output = f(&mut file).map_err(|e| MutationError::Apply(e.into()))?;
+        let output = f(&mut file).map_err(|e| MutationError::Apply(e.into()))?;
 
-    if commit_mode {
-        let parent_now = integration_parent_sha(path)?;
-        if parent_before.as_deref() != Some(&parent_now) {
+        if commit_mode {
+            let parent_now = integration_parent_sha(path)?;
+            if parent_before.as_deref() != Some(&parent_now) {
+                if attempt + 1 == PERSIST_CONFLICT_ATTEMPTS {
+                    return Err(MutationError::Conflict {
+                        path: path.to_path_buf(),
+                    });
+                }
+                continue;
+            }
+        } else if file_stamp(path) != stamp_before {
             return Err(MutationError::Conflict {
                 path: path.to_path_buf(),
             });
         }
-    } else {
-        let stamp_now = file_stamp(path);
-        if stamp_now != stamp_before {
-            return Err(MutationError::Conflict {
-                path: path.to_path_buf(),
-            });
+
+        match persist_locked_targets(path, &file, parent_before.as_deref()) {
+            Ok(()) => return Ok(output),
+            Err(MutationError::Conflict { .. })
+                if commit_mode && attempt + 1 < PERSIST_CONFLICT_ATTEMPTS =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
         }
     }
-
-    persist_locked_targets(path, &file)?;
-    // Lock released on drop of lock_file at end of scope.
-    Ok(output)
+    Err(MutationError::Conflict {
+        path: path.to_path_buf(),
+    })
 }
 
 #[cfg(test)]
@@ -1402,17 +1587,17 @@ mod lock_keying_tests {
     }
 
     #[test]
-    fn lock_path_lives_under_env_temp_dir() {
+    fn lock_path_ignores_process_tmpdir() {
         let tmp = tempfile::tempdir().unwrap();
         let yaml = touch_yaml(tmp.path());
 
         let lock = lock_path_for(&yaml).unwrap();
-        let temp_root = std::env::temp_dir();
+        let root = stable_user_temp_dir().join("bullseye").join("locks");
         assert!(
-            lock.starts_with(&temp_root),
-            "lock path {} must live under env::temp_dir() ({})",
+            lock.starts_with(&root),
+            "lock path {} must live under the TMPDIR-independent root {}",
             lock.display(),
-            temp_root.display(),
+            root.display(),
         );
         assert!(
             !lock.starts_with(tmp.path()),

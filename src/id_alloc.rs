@@ -75,7 +75,11 @@ static ID_RE: OnceLock<Regex> = OnceLock::new();
 
 /// Keys of one worktree's working-tree ledger, stamped with the
 /// modification time and length they were read at.
-type CachedLedgerKeys = (Instant, (std::time::SystemTime, u64), HashSet<String>);
+type CachedLedgerKeys = (
+    Instant,
+    (std::time::SystemTime, u64, String),
+    HashSet<String>,
+);
 
 static WORKTREE_CACHE: Mutex<Option<HashMap<PathBuf, CachedLedgerKeys>>> = Mutex::new(None);
 
@@ -118,19 +122,37 @@ fn id_re() -> &'static Regex {
         // diff line. Whitespace between `+` and the key is required
         // and uses `[^\S\n]` rather than `\s` so the `(?m)` mode's
         // line-anchored `^` doesn't get confused by embedded newlines.
-        Regex::new(r"(?m)^\+[^\S\n]+(T\d+(?:\.\d+)*):").expect("id_alloc regex is well-formed")
+        // Optional quotes: `+  "T2":` is a real key (defect hunt
+        // 2026-11-20 #6). The capture stays the bare id.
+        Regex::new(r#"(?m)^\+[^\S\n]+["']?(T\d+(?:\.\d+)*)["']?:"#)
+            .expect("id_alloc regex is well-formed")
     })
 }
 
 fn key_re() -> &'static Regex {
     KEY_RE.get_or_init(|| {
-        // A target key line in a ledger file: indented `T15:` or
-        // `T1.2:` with nothing after the colon. Requiring the bare key
-        // keeps prose in a block scalar (`    T5: see above`) from
-        // reserving a number.
-        Regex::new(r"(?m)^[^\S\n]+(T\d+(?:\.\d+)*):[^\S\n]*$")
+        // Fallback when the ledger does not parse. Optional quotes and
+        // a trailing comment still name a key (defect hunt 2026-11-20
+        // #5). A file that parses uses its real keys, so prose such as
+        // `T5: see above` is not reserved.
+        Regex::new(r#"(?m)^[^\S\n]+["']?(T\d+(?:\.\d+)*)["']?:"#)
             .expect("id_alloc key regex is well-formed")
     })
+}
+
+/// Keys a create must not reuse. Prefer the parsed target map, including
+/// blocks that failed to deserialize, so a quoted or commented key is
+/// reserved. A file that does not parse falls back to [`key_re`].
+fn keys_from_ledger_text(raw: &str) -> HashSet<String> {
+    if let Ok(file) = crate::store::parse_targets_content(raw, Path::new("bullseye.yaml")) {
+        let mut keys: HashSet<String> = file.targets.keys().cloned().collect();
+        keys.extend(file.load_parse_failures.keys().cloned());
+        return keys;
+    }
+    key_re()
+        .captures_iter(raw)
+        .map(|cap| cap[1].to_string())
+        .collect()
 }
 
 const PERSIST_VERSION: u32 = 1;
@@ -446,15 +468,25 @@ fn sibling_ledger_keys(path: &Path, bound: Duration) -> std::io::Result<Option<H
     }
 }
 
-/// Target keys in one ledger file, memoised by modification time and
-/// length. A missing file has no keys.
+/// Target keys in one ledger file, memoised by modification time,
+/// length, and a SHA-256 of the bytes. A missing file has no keys.
+///
+/// mtime and length alone miss a same-length edit restored to the old
+/// mtime (defect hunt 2026-11-20 #7). The hash is computed here, on the
+/// caller, which for a sibling ledger is the helper thread.
 fn ledger_keys(path: &Path) -> std::io::Result<HashSet<String>> {
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
         Err(e) => return Err(e),
     };
-    let stamp = (meta.modified()?, meta.len());
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(e) => return Err(e),
+    };
+    let digest = format!("{:x}", Sha256::digest(raw.as_bytes()));
+    let stamp = (meta.modified()?, meta.len(), digest);
 
     {
         let guard = WORKTREE_CACHE
@@ -468,15 +500,7 @@ fn ledger_keys(path: &Path) -> std::io::Result<HashSet<String>> {
         }
     }
 
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
-        Err(e) => return Err(e),
-    };
-    let keys: HashSet<String> = key_re()
-        .captures_iter(&raw)
-        .map(|cap| cap[1].to_string())
-        .collect();
+    let keys = keys_from_ledger_text(&raw);
 
     let mut guard = WORKTREE_CACHE
         .lock()
