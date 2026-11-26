@@ -698,18 +698,16 @@ impl GateStore for FsGateStore {
             return true;
         }
         // git merge-base --is-ancestor: exit 0 means `fix` is an
-        // ancestor of (or equal to) `code` — the real ancestry check,
-        // not string-prefix guessing, so a rebased/renamed history is
-        // still answered correctly.
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(&self.repo_dir)
-            .arg("merge-base")
-            .arg("--is-ancestor")
-            .arg(fix)
-            .arg(code)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        // ancestor of (or equal to) `code`. Exit 1 is "not an ancestor".
+        // A timeout or a git that does not answer is the same answer as
+        // not-an-ancestor: the gate check already refuses that
+        // (defect hunt 2026-11-20 #11). This used to be `Command::status`
+        // with no deadline, including while the ledger lock was held.
+        crate::bounded::git_query_detailed(
+            &self.repo_dir,
+            &["merge-base", "--is-ancestor", fix, code],
+            crate::bounded::GIT_QUERY_TIMEOUT,
+        )
+        .is_ok()
     }
 }

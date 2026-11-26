@@ -15,6 +15,7 @@ mod commit_mode_optin;
 mod context_indent_repair;
 mod convergence;
 mod core_api;
+mod defect_hunt;
 mod git_guard;
 mod github;
 mod id_alloc;

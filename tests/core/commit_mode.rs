@@ -69,6 +69,7 @@ fn one_write_lands_on_ref_tip() {
     let res = write_ledger_at_ref_with_retry(
         tmp.path(),
         DEFAULT_REF,
+        LEDGER_PATH,
         next.as_bytes(),
         "commit-mode one write",
         8,
@@ -80,7 +81,7 @@ fn one_write_lands_on_ref_tip() {
 }
 
 #[test]
-fn concurrent_conflicting_writes_both_land_with_retry() {
+fn concurrent_writers_leave_one_whole_snapshot() {
     let tmp = tempfile::tempdir().unwrap();
     init_repo_with_ledger(tmp.path(), SEED_YAML);
     let barrier = Arc::new(Barrier::new(2));
@@ -97,6 +98,7 @@ fn concurrent_conflicting_writes_both_land_with_retry() {
                 write_ledger_at_ref_with_retry(
                     &dir,
                     DEFAULT_REF,
+                    LEDGER_PATH,
                     body.as_bytes(),
                     &format!("commit-mode {tag}"),
                     8,
@@ -107,11 +109,18 @@ fn concurrent_conflicting_writes_both_land_with_retry() {
 
     let results = handles
         .into_iter()
-        .map(|h| h.join().expect("join").expect("retry write"))
+        .map(|h| h.join().expect("join"))
         .collect::<Vec<_>>();
 
+    let oks: Vec<_> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+    let conflicts = results
+        .iter()
+        .filter(|r| matches!(r, Err(WriteError::Conflict)))
+        .count();
+    assert!(!oks.is_empty(), "one writer must land: {results:?}");
+    assert_eq!(oks.len() + conflicts, 2, "{results:?}");
     let tip = ref_tip(&dir, DEFAULT_REF).unwrap();
-    for r in &results {
+    for r in &oks {
         assert!(
             is_ancestor(&dir, &r.commit_sha, &tip),
             "commit {} must be reachable from tip {}",
@@ -119,7 +128,13 @@ fn concurrent_conflicting_writes_both_land_with_retry() {
             tip
         );
     }
-    assert_ne!(results[0].commit_sha, results[1].commit_sha);
+    let tip_body = show_ledger_at_ref(&dir, DEFAULT_REF);
+    let a = tip_body.contains("landed-by: writer-a");
+    let b = tip_body.contains("landed-by: writer-b");
+    assert!(
+        a != b,
+        "the tip must be one writer's whole snapshot, not a replay that dropped the other: {tip_body}"
+    );
 }
 
 #[test]
@@ -136,7 +151,14 @@ fn concurrent_single_attempt_one_conflicts() {
             thread::spawn(move || {
                 barrier.wait();
                 let body = format!("{SEED_YAML}# race-{n}\n");
-                write_ledger_at_ref(&dir, DEFAULT_REF, body.as_bytes(), "race", &index)
+                write_ledger_at_ref(
+                    &dir,
+                    DEFAULT_REF,
+                    LEDGER_PATH,
+                    body.as_bytes(),
+                    "race",
+                    &index,
+                )
             })
         })
         .collect::<Vec<_>>();

@@ -264,13 +264,15 @@ don't silently clobber each other:
 
 1. **Out-of-tree lockfile.** Bullseye acquires an exclusive advisory
    lock (POSIX `flock(2) LOCK_EX`; Windows `LockFileEx`) on a 0-byte
-   sentinel file under `std::env::temp_dir()/bullseye/locks/`, named
-   by the hex `(dev_t, ino_t)` of the yaml's parent directory. Keying
-   on the parent dir's inode pair means the lock follows the project
-   across atomic-rename writes (which change the yaml's inode but not
-   the parent's), repo directory renames (which keep the directory's
-   inode), and symlinked access paths (canonicalised before stat). On
-   macOS this resolves to the per-user `$TMPDIR`; on Linux to `/tmp`.
+   sentinel file under the per-user temp directory's `bullseye/locks/`,
+   named by the hex `(dev_t, ino_t)` of the yaml's parent directory.
+   Keying on the parent dir's inode pair means the lock follows the
+   project across atomic-rename writes (which change the yaml's inode
+   but not the parent's), repo directory renames (which keep the
+   directory's inode), and symlinked access paths (canonicalised
+   before stat). The directory is the Darwin user temp dir (`confstr`,
+   not `$TMPDIR`) on macOS and `/tmp` on other Unix, so two processes
+   with different `TMPDIR` values still share one flock.
    The project directory itself stays clean — no lockfile artefact
    next to the yaml.
 2. **Bounded wait.** Lock acquisition times out after ~5 s with a

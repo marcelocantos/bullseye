@@ -55,7 +55,10 @@ pub struct FrontierTarget {
 /// Ownership exclusion does **not** make a target terminal: dependents
 /// stay blocked until the target is achieved or set aside.
 pub fn frontier(file: &TargetsFile) -> Vec<FrontierTarget> {
-    frontier_on(file, chrono::Utc::now().date_naive())
+    // The same calendar day apply and the T3 panel already use.
+    // Utc disagrees with that clock for the hours the dates differ
+    // (defect hunt 2026-11-20 #14).
+    frontier_on(file, chrono::Local::now().date_naive())
 }
 
 /// Frontier as of `today` (🎯T50 date-gated postponement).

@@ -26,7 +26,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::bounded::{GIT_QUERY_TIMEOUT, git_query};
+use crate::bounded::{GIT_QUERY_TIMEOUT, GitQueryError, git_query, git_query_detailed};
 
 /// Guard error: the repo containing `bullseye.yaml` is in a state
 /// where writing the ledger would silently lose work.
@@ -68,6 +68,11 @@ pub enum MutationGuard {
         ref_name: String,
         reason: String,
     },
+    /// git did not answer. A timeout or a non-zero `rev-parse` is not
+    /// "there is no repo", and a `symbolic-ref` that never exits is not
+    /// detached HEAD (defect hunt 2026-11-20 #12 and #13). The write
+    /// stops until git answers.
+    GitUnavailable { repo_root: PathBuf, reason: String },
 }
 
 impl MutationGuard {
@@ -149,6 +154,20 @@ impl MutationGuard {
                 cwd = cwd.display(),
                 repo = repo_root.display(),
             ),
+            MutationGuard::GitUnavailable { repo_root, reason } => format!(
+                "bullseye refuses to mutate targets here: git did not answer \
+                 for the repo at {repo} ({reason}). The detached-HEAD guard \
+                 cannot tell a healthy branch from a checkout that must not \
+                 be written, so the write stops.\n\
+                 \n\
+                 cwd was: {cwd}\n\
+                 repo:    {repo}\n\
+                 \n\
+                 Retry once `git rev-parse` and `git symbolic-ref` answer.",
+                repo = repo_root.display(),
+                reason = reason,
+                cwd = cwd.display(),
+            ),
         }
     }
 }
@@ -171,15 +190,20 @@ impl MutationGuard {
 /// - `Err(MutationGuard::Submodule { .. })` if `git rev-parse
 ///   --show-superproject-working-tree` returns a non-empty path.
 /// - `Err(MutationGuard::DetachedHead { .. })` if `git symbolic-ref -q
-///   HEAD` exits non-zero (HEAD doesn't resolve to a named ref).
+///   HEAD` runs and exits non-zero (HEAD doesn't resolve to a named ref).
+/// - `Err(MutationGuard::GitUnavailable { .. })` if those probes time
+///   out, fail to spawn, or `rev-parse` fails for a reason other than
+///   "not a repository".
 ///
 /// The submodule check is evaluated first; a submodule worktree with
 /// detached HEAD reports as Submodule (the more actionable error: fix
 /// the cwd, not the branch).
 pub fn check_mutation_allowed(repo_root: &Path) -> Result<(), MutationGuard> {
     // No git repo at all → nothing to guard. Refusing here would
-    // block valid external-shadow-tree usage.
-    if !is_git_repo(repo_root) {
+    // block valid external-shadow-tree usage. A git that fails is
+    // not that case: exit 1 used to look like "not a repo" and the
+    // write was allowed on a detached checkout (defect hunt #12).
+    if !git_repo_or_unavailable(repo_root)? {
         return Ok(());
     }
 
@@ -191,7 +215,11 @@ pub fn check_mutation_allowed(repo_root: &Path) -> Result<(), MutationGuard> {
         });
     }
 
-    if is_detached_head(repo_root) {
+    // A symbolic-ref that ran and exited non-zero is detached HEAD.
+    // A timeout or a spawn failure is the same closed failure as a
+    // rev-parse that did not answer (defect hunt #13). The old code
+    // treated every `None` as detached, including that timeout.
+    if is_detached_head(repo_root).map_err(|err| git_unavailable(repo_root, err))? {
         let current_sha = current_head_sha(repo_root).unwrap_or_else(|| "<unknown>".to_string());
         return Err(MutationGuard::DetachedHead {
             repo_root: repo_root.to_path_buf(),
@@ -208,7 +236,7 @@ pub fn check_commit_mode_integration_ref(
     repo_root: &Path,
     ref_name: &str,
 ) -> Result<(), MutationGuard> {
-    if !is_git_repo(repo_root) {
+    if !git_repo_or_unavailable(repo_root)? {
         return Ok(());
     }
     if let Err(reason) = crate::commit_mode::integration_ref_allowed(ref_name) {
@@ -228,16 +256,48 @@ pub fn check_commit_mode_integration_ref(
     Ok(())
 }
 
-/// True iff `dir` is inside a git working tree. `git rev-parse
-/// --is-inside-work-tree` prints `true` and exits 0; any other shape
-/// (no repo, bare repo, missing git binary) returns false.
-fn is_git_repo(dir: &Path) -> bool {
-    git_query(
+/// `Ok(true)` inside a work tree, `Ok(false)` when git says this is
+/// not a repository (or prints something other than `true`), and
+/// `Ok(false)` when `dir` does not exist. External init probes the
+/// shadow directory before creating it; `git -C` on that path exits
+/// with "cannot change to …: No such file or directory", which is not
+/// "not a git repository", and refusing it blocked every external
+/// ledger. A missing path is not a checkout. Any other failure —
+/// timeout, spawn, or exit 1 from a directory that is there — is
+/// `Err`, so the caller fails closed instead of treating a broken git
+/// as "no repo" (defect hunt #12).
+fn is_git_repo(dir: &Path) -> Result<bool, GitQueryError> {
+    match std::fs::metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(GitQueryError::Failed(format!(
+                "failed to inspect {}: {e}",
+                dir.display()
+            )));
+        }
+        Ok(meta) if !meta.is_dir() => return Ok(false),
+        Ok(_) => {}
+    }
+    match git_query_detailed(
         dir,
         &["rev-parse", "--is-inside-work-tree"],
         GIT_QUERY_TIMEOUT,
-    )
-    .is_some_and(|s| s.trim() == "true")
+    ) {
+        Ok(answer) => Ok(answer.trim() == "true"),
+        Err(GitQueryError::NotARepo) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn git_repo_or_unavailable(repo_root: &Path) -> Result<bool, MutationGuard> {
+    is_git_repo(repo_root).map_err(|err| git_unavailable(repo_root, err))
+}
+
+fn git_unavailable(repo_root: &Path, err: GitQueryError) -> MutationGuard {
+    MutationGuard::GitUnavailable {
+        repo_root: repo_root.to_path_buf(),
+        reason: err.to_string(),
+    }
 }
 
 /// Return the absolute path of the parent project's working tree if
@@ -259,12 +319,28 @@ fn superproject_working_tree(dir: &Path) -> Option<PathBuf> {
     }
 }
 
-/// True iff `HEAD` is detached. `git symbolic-ref -q HEAD` exits 0
-/// with the ref name on a normal branch and exits non-zero on detached
-/// HEAD; any spawn failure is treated as "not detached" (we'd rather
-/// false-pass than refuse a mutation when git is broken).
-fn is_detached_head(dir: &Path) -> bool {
-    git_query(dir, &["symbolic-ref", "-q", "HEAD"], GIT_QUERY_TIMEOUT).is_none()
+/// `Ok(true)` when `git symbolic-ref -q HEAD` runs and exits non-zero:
+/// HEAD is not a named ref. `Ok(false)` when it prints a ref. A timeout,
+/// a spawn failure, or a disappeared waiter is `Err` — those are not
+/// detached HEAD. The previous comment claimed a spawn failure was
+/// "not detached"; the code treated every `None` as detached.
+fn is_detached_head(dir: &Path) -> Result<bool, GitQueryError> {
+    match git_query_detailed(dir, &["symbolic-ref", "-q", "HEAD"], GIT_QUERY_TIMEOUT) {
+        Ok(name) => Ok(name.trim().is_empty()),
+        Err(GitQueryError::Failed(reason)) if !git_answered(&reason) => {
+            Err(GitQueryError::Failed(reason))
+        }
+        Err(GitQueryError::Failed(_)) => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
+/// A `symbolic-ref` that ran and exited has a `git … failed:` reason.
+/// Timeout, spawn failure, and a lost waiter did not answer.
+fn git_answered(reason: &str) -> bool {
+    !reason.contains("timed out")
+        && !reason.contains("failed to spawn")
+        && !reason.contains("exited unexpectedly")
 }
 
 /// Best-effort short SHA of the current HEAD. Used purely for error
@@ -365,6 +441,15 @@ mod tests {
         // bullseye.yaml lives outside any working tree.
         let tmp = TempDir::new().unwrap();
         check_mutation_allowed(tmp.path()).expect("non-git dir should pass");
+    }
+
+    #[test]
+    fn allows_mutation_when_the_probe_path_does_not_exist() {
+        // External init asks about the shadow directory before creating
+        // it. That path is not a checkout.
+        let tmp = TempDir::new().unwrap();
+        let missing = tmp.path().join("shadow-not-created-yet");
+        check_mutation_allowed(&missing).expect("a missing path is not a checkout");
     }
 
     #[test]
