@@ -226,6 +226,28 @@ advisory dirty-tree report. Nothing about "green" is expressible only
 on a server. Each step prints its diagnostic on failure rather than a
 bare exit code. `make hooks` sets `core.hooksPath=scripts/hooks`.
 
+## Code signing
+
+Every macOS bullseye program is signed with Canticode's Developer ID
+(`Developer ID Application: Canticode Pty Ltd (N29CRQ669R)`) under the fixed
+identifier `com.marcelocantos.<binary file name>`, through `scripts/sign.sh
+<identifier> <path>`. An ad hoc signature changes with every build, so macOS
+re-asks each privacy grant (a pending removable-volume prompt stalls
+`/Volumes/Storage`); the Developer ID designated requirement (identifier plus
+team) survives rebuilds. Dev and release builds use the same identifier.
+
+- `bullseye` is `com.marcelocantos.bullseye`; `make build` signs
+  `target/debug/bullseye`, and `scripts/release-package.sh` signs the darwin
+  binary before it is tarred and refuses to package one without
+  `TeamIdentifier=N29CRQ669R`. The release is built locally, not in CI.
+- `~/.local/libexec/bullseye-t3-preview` (LaunchAgent
+  `com.marcelocantos.bullseye-t3-preview`) is copied there by hand; no script
+  in this repo builds or installs it. Sign it as
+  `scripts/sign.sh com.marcelocantos.bullseye-t3-preview <path>` when copying.
+- A missing identity or signing failure never fails a build: the binary stays
+  ad hoc and the output says `could not sign`. `SIGN_IDENTITY=<name>` overrides
+  the identity (use a bogus one to test that path). Say so when it happens.
+
 ## Release
 
 Local, from the dev Mac. There is no release workflow:

@@ -92,6 +92,7 @@ lint:
 
 build:
 	cargo build
+	@scripts/sign.sh com.marcelocantos.bullseye target/debug/bullseye
 
 # --- release (local; the gate above is the preflight oracle) ----------
 #
