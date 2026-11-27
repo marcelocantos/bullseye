@@ -24,6 +24,15 @@ build_one() {
 	cargo "$builder" --release --target "$triple"
 
 	cp "target/${triple}/release/bullseye" "$STAGE/bullseye"
+	# A deploy may fall back to ad hoc; a release may not. Same identifier as
+	# local builds, so one macOS privacy grant covers both.
+	if [[ $triple == *-apple-darwin ]]; then
+		scripts/sign.sh com.marcelocantos.bullseye "$STAGE/bullseye"
+		if ! codesign --display --verbose=2 "$STAGE/bullseye" 2>&1 | grep -qx "TeamIdentifier=N29CRQ669R"; then
+			echo "release-package: bullseye is not signed with Canticode's Developer ID; not packaging it" >&2
+			exit 1
+		fi
+	fi
 	tar -czf "$DIST/$asset" -C "$STAGE" bullseye -C "$ROOT" LICENSE NOTICE THIRDPARTY.txt README.md
 	rm -f "$STAGE/bullseye"
 	echo "wrote dist/$asset"
