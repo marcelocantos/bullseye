@@ -28,6 +28,13 @@ else
     echo "bullseye: brew install marcelocantos/tap/bullseye" >&2
     exit 1
   fi
+  # macOS keys a privacy grant to a program's real path, and Homebrew's contains the
+  # version, so each upgrade asked again; an unanswered dialog blocks /Volumes/Storage.
+  # Where the owner's daemon-pin tool exists, run the same release from its fixed, signed
+  # copy. Elsewhere the Homebrew binary runs as before.
+  if command -v daemon-pin >/dev/null 2>&1; then
+    BIN="$(daemon-pin path bullseye bin/bullseye com.marcelocantos.bullseye)"
+  fi
 fi
 
 if [ "${1:-}" = "--print-bin" ]; then
