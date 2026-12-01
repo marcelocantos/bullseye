@@ -54,6 +54,8 @@ but no MCP client can talk to it.
    launchd/install.sh        # from a clone; renders the LaunchAgent com.marcelocantos.bullseye
    lsof -iTCP:18743 -sTCP:LISTEN    # confirm it is listening
    ```
+   The installer is for macOS. On Linux, run `bullseye serve` in the
+   foreground or under your service manager before registering the URL.
    These examples use the default address. If `addr` is customized in
    your configuration file, get it with `bullseye serve --print-addr`
    and use that address/port for verification and every client URL below.
@@ -1118,7 +1120,9 @@ bullseye_portfolio()          → cross-repo portfolio summary
 
 These are live caveats for the **current** binary. If you are seeing
 the old failure, the installed binary is older than this guide —
-`brew upgrade marcelocantos/tap/bullseye` and restart the session.
+`brew upgrade marcelocantos/tap/bullseye`, restart the daemon, then restart
+the client session. On macOS use `svc restart bullseye` where available,
+or `launchctl kickstart -k gui/$(id -u)/com.marcelocantos.bullseye`.
 
 - **`char boundary; it is inside '🎯'` (🎯T63).** A v0.44.0-or-older
   binary panics in `text_mentions_target_id` on multi-byte UTF-8

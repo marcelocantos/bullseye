@@ -28,6 +28,10 @@ Then start the daemon. MCP is served over HTTP only — one supervised
 process for every agent on the machine, so startup cost is paid once
 rather than per session.
 
+On macOS, use the LaunchAgent below. On Linux, run `bullseye serve` in
+the foreground or under your service manager, then use the same HTTP
+registration and verification commands.
+
 The examples below use the default port. With a custom `addr` in your
 [configuration file](docs/configuration.md), use that address for client
 registration and listener verification too (`bullseye serve --print-addr`).
@@ -281,8 +285,8 @@ don't silently clobber each other:
 3. **Fresh read.** Inside the lock, bullseye re-reads the yaml from
    disk, bypassing its in-memory parse cache. Any prior-version state
    held across tool calls is invalidated.
-4. **CAS on `(mtime, len)`.** Before writing back, bullseye re-stats
-   the yaml. If either field changed between read and write — caught
+4. **CAS on raw bytes.** Before writing back, bullseye re-hashes
+   the yaml with SHA-256. If the bytes changed between read and write — caught
    when a non-flock-honouring writer (a text editor, a quick-edit
    script) modified the file under our nose — the mutation fails with
    a conflict error and is not applied.
@@ -293,15 +297,18 @@ don't silently clobber each other:
    file handle drops at the end of the operation.
 
 **If your tool wants to edit `bullseye.yaml` safely alongside bullseye:**
-the simplest path is to rely on bullseye's CAS-on-`(mtime, len)`
+the simplest path is to rely on bullseye's raw-byte CAS
 detection — do your read-modify-write quickly; if bullseye's flock
 window overlaps yours, its CAS check will detect your edit and
 report a conflict rather than clobbering it. On conflict, retry. To
 participate in bullseye's flock directly, replicate the lock-path
 computation: `canonicalize` the yaml's parent directory, take its
 `(dev_t, ino_t)`, and `flock` the file
-`<temp_dir>/bullseye/locks/<dev>-<ino>.lock` (`mkdir -p` the parent
+`<stable_user_temp>/bullseye/locks/<dev>-<ino>.lock` (`mkdir -p` the parent
 first; the lockfile auto-creates as a 0-byte sentinel).
+
+On macOS the stable root is Darwin's per-user temp directory (`confstr`),
+independent of `TMPDIR`; other Unix platforms use `/tmp`.
 
 **First time in a new repo:**
 

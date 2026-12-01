@@ -19,6 +19,25 @@ Snapshot as of 🎯T39.1 (dotted children are umbrella `depends_on`
 edges) on the T73 / T62–T72 base.
 Changes affecting the interaction surface, newest first:
 
+- **ID-history recovery and ledger-write reliability** (v0.62.0,
+  🎯T129–🎯T155, 🎯T209). When remembered Git tips disappear after pruning
+  or `.git` replacement, allocation retries one full history scan while
+  retaining reserved IDs, then persists replacement tips and resumes
+  incremental scans. Timeouts still fail closed. Worktrees serialize
+  allocation; unreadable siblings are skipped with a visible note.
+  Writes compare raw SHA-256 bytes, including detection of changed missing-file
+  state, and use a stable per-user temp lock root independent of `TMPDIR`.
+  Commit-mode retries reapply patches to fresh snapshots, duplicate target
+  keys are refused, status transitions validate before saving, and abandoned calls cannot
+  subsequently persist. These guarantees supersede the historical
+  `(mtime, len)` and sibling-lockfile descriptions below.
+
+- **macOS daemon lifecycle** (v0.62.0). A LaunchAgent replaces
+  supervisord; macOS packages use Canticode's Developer ID and the fixed
+  identifier `com.marcelocantos.bullseye`. Where `daemon-pin` is installed,
+  startup refreshes a signed fixed-path copy from Homebrew. Release
+  deployment verifies the launcher's selected path and build provenance.
+
 - **YAML startup configuration** (v0.61.0, 🎯T117). The default file is
   `$XDG_CONFIG_HOME/bullseye/config.yaml` (fallback `~/.config/bullseye/config.yaml`).
   Precedence is defaults < file < environment < CLI. `--config` selects a
