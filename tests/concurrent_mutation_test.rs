@@ -96,17 +96,20 @@ fn concurrent_cli_creates_in_two_worktrees_never_reuse_an_id() {
     git(&["commit", "-qm", "seed"]);
     let other = dir.path().join("other");
     git(&["worktree", "add", "-qb", "other", other.to_str().unwrap()]);
-    let barrier = Arc::new(Barrier::new(2));
-    let threads: Vec<_> = [dir.path().to_path_buf(), other.clone()]
-        .into_iter()
-        .enumerate()
-        .map(|(worker, cwd)| {
-            let barrier = barrier.clone();
-            let data = dir.path().join(format!("data-{worker}"));
-            std::thread::spawn(move || {
-                for turn in 0..8 {
+    const ROUNDS: usize = 8;
+    let worktrees = [dir.path().to_path_buf(), other.clone()];
+    for turn in 0..ROUNDS {
+        let barrier = Arc::new(Barrier::new(worktrees.len()));
+        let threads: Vec<_> = worktrees
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(worker, cwd)| {
+                let barrier = barrier.clone();
+                let data = dir.path().join(format!("data-{worker}"));
+                std::thread::spawn(move || {
                     barrier.wait();
-                    let output = Command::new(env!("CARGO_BIN_EXE_bullseye"))
+                    Command::new(env!("CARGO_BIN_EXE_bullseye"))
                         .env("BULLSEYE_DATA_DIR", &data)
                         .args([
                             "--no-config",
@@ -121,23 +124,26 @@ fn concurrent_cli_creates_in_two_worktrees_never_reuse_an_id() {
                         ])
                         .arg(&cwd)
                         .output()
-                        .unwrap();
-                    assert!(
-                        output.status.success(),
-                        "{}",
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                }
+                        .unwrap()
+                })
             })
-        })
-        .collect();
-    for thread in threads {
-        thread.join().unwrap();
+            .collect();
+        // Join both workers before reporting a failure. A persistent worker
+        // must not strand its peer at the next round's barrier when it panics.
+        let results: Vec<_> = threads.into_iter().map(|thread| thread.join()).collect();
+        for result in results {
+            let output = result.expect("CLI worker panicked");
+            assert!(
+                output.status.success(),
+                "worker failed in round {turn}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
     let main = bullseye::store::load(&dir.path().join("bullseye.yaml")).unwrap();
     let other = bullseye::store::load(&other.join("bullseye.yaml")).unwrap();
-    assert_eq!(main.targets.len(), 9);
-    assert_eq!(other.targets.len(), 9);
+    assert_eq!(main.targets.len(), ROUNDS + 1);
+    assert_eq!(other.targets.len(), ROUNDS + 1);
     let collisions: Vec<_> = main
         .targets
         .keys()
