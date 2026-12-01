@@ -708,6 +708,110 @@ fn allocating_write_skips_a_stalled_sibling_and_says_so() {
 }
 
 #[test]
+fn re_created_git_metadata_recovers_all_missing_remembered_tips() {
+    // Gadgets, 2026-12-01: .git was re-created at the same path, leaving
+    // every persisted tip absent while its target IDs still needed reserving.
+    let _guard = t28_lock();
+    use bullseye::{handler, id_alloc};
+    let data = tempfile::tempdir().unwrap();
+    let _shadow = ShadowFixture::with_root(data.path());
+    let tmp = t28_repo_with_branched_id();
+    let yaml = tmp.path().join("bullseye.yaml");
+    let old_ids = id_alloc::historical_ids(&yaml).expect("persist original history");
+    assert!(old_ids.contains("T2") && old_ids.contains("T3"));
+    let state_path = std::fs::read_dir(data.path().join("id-history"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let old_state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    let old_tips = old_state["scanned_tips"].as_array().unwrap();
+    assert!(!old_tips.is_empty());
+
+    std::fs::remove_dir_all(tmp.path().join(".git")).unwrap();
+    t28_git_init(tmp.path());
+    let mut file = store::load(&yaml).unwrap();
+    file.targets
+        .insert("T1.1".into(), file.targets["T1"].clone());
+    file.targets
+        .get_mut("T1")
+        .unwrap()
+        .depends_on
+        .push("T1.1".into());
+    store::save(&yaml, &file).unwrap();
+    t28_git(tmp.path(), &["add", "bullseye.yaml"]);
+    t28_git(
+        tmp.path(),
+        &["commit", "-q", "-m", "import replacement history"],
+    );
+    for tip in old_tips {
+        let result = std::process::Command::new("git")
+            .arg("-C")
+            .arg(tmp.path())
+            .args(["cat-file", "-e", tip.as_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            !result.status.success(),
+            "remembered tip still exists: {tip}"
+        );
+    }
+
+    id_alloc::clear_process_cache_for_tests();
+    let scans_before = id_alloc::git_log_invocation_count_for_tests();
+    let cwd = tmp.path().to_string_lossy().to_string();
+    let create = || {
+        let mut request = t64_commit(&cwd, "track");
+        request.name = Some("Allocation after Git replacement".into());
+        request.acceptance = Some(vec![
+            "Allocation recovers without losing reservations".into(),
+        ]);
+        text_from_call_result(handler::handle_commit(request).unwrap())
+    };
+    let text = create();
+    assert!(text.contains("ids: T4\n"), "{text}");
+    assert_eq!(
+        id_alloc::git_log_invocation_count_for_tests() - scans_before,
+        2,
+        "one failed incremental scan followed by one full scan"
+    );
+    assert!(store::load(&yaml).unwrap().targets.contains_key("T4"));
+    let recovered: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    for id in old_ids.iter().map(String::as_str).chain(["T1.1"]) {
+        assert!(
+            recovered["ids"].as_array().unwrap().contains(&id.into()),
+            "{id}"
+        );
+    }
+    let recovered_tips = recovered["scanned_tips"].as_array().unwrap();
+    assert!(!recovered_tips.is_empty());
+    for tip in recovered_tips {
+        assert!(!old_tips.contains(tip));
+        t28_git(tmp.path(), &["cat-file", "-e", tip.as_str().unwrap()]);
+    }
+
+    t28_git(tmp.path(), &["add", "bullseye.yaml"]);
+    t28_git(
+        tmp.path(),
+        &["commit", "-q", "-m", "persist recovered allocation"],
+    );
+    id_alloc::clear_process_cache_for_tests();
+    let scans_before = id_alloc::git_log_invocation_count_for_tests();
+    let text = create();
+    assert!(text.contains("ids: T5\n"), "{text}");
+    assert_eq!(
+        id_alloc::git_log_invocation_count_for_tests() - scans_before,
+        1
+    );
+    let args = id_alloc::last_git_log_args_for_tests().unwrap();
+    assert!(args.iter().any(|arg| arg == "--not"), "{args:?}");
+    assert!(!args.iter().any(|arg| arg == "--all"), "{args:?}");
+}
+
+#[test]
 fn a_pruned_remembered_tip_does_not_disable_the_scan() {
     // Analysis 2026-11-22, D5: the incremental scan runs
     // `git log <new tips> --not <remembered tips>`; once a remembered tip
