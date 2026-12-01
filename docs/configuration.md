@@ -70,6 +70,14 @@ its configuration. Process settings belong here; targets stay in `bullseye.yaml`
 
 ## LaunchAgent
 
+On macOS the launcher selects the installed Homebrew binary. Where
+`daemon-pin` is available, it refreshes a signed copy at the fixed path
+`~/.local/libexec/pinned/bullseye/bin/bullseye` before running it. This
+preserves macOS privacy grants across Homebrew version changes.
+`launchd/run-bullseye.sh --print-bin` prints the selected executable.
+After an upgrade, restart the daemon so it refreshes the copy and loads
+the new code. Linux users can run `bullseye serve` under their service manager.
+
 The launcher invokes `bullseye serve` and lets it read the user's file. It
 does not inject a default address or force the plugin off. The installer
 persists explicit `BULLSEYE_ADDR` and `BULLSEYE_T3_PLUGIN` overrides in the

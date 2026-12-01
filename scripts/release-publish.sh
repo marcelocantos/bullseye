@@ -63,28 +63,37 @@ restart_local_bullseye_daemon() {
 		echo "release-publish: ${label} not loaded in launchd — skipping daemon restart" >&2
 		return 0
 	fi
+	local expected_bin previous_pid
+	expected_bin="$("$ROOT/launchd/run-bullseye.sh" --print-bin)"
+	previous_pid="$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null | head -n 1 || true)"
 	echo "release-publish: launchctl kickstart -k ${service} …" >&2
 	launchctl kickstart -k "$service"
 
 	local i=0
+	local pid=""
 	while [[ "$i" -lt 30 ]]; do
-		if lsof -nP -iTCP:"$port" -sTCP:LISTEN -t >/dev/null 2>&1; then
+		pid="$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null | head -n 1 || true)"
+		if [[ -n "$pid" && "$pid" != "$previous_pid" ]]; then
 			break
 		fi
 		sleep 1
 		i=$((i + 1))
 	done
 
-	local pid listen_bin cli_bin
-	pid="$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null | head -n 1 || true)"
-	if [[ -z "$pid" ]]; then
-		echo "release-publish: nothing listening on :${port} after daemon restart" >&2
+	local listen_bin daemon_build cli_build
+	if [[ -z "$pid" || "$pid" == "$previous_pid" ]]; then
+		echo "release-publish: no replacement listener on :${port} after daemon restart" >&2
 		exit 1
 	fi
 	listen_bin="$(ps -p "$pid" -o command= 2>/dev/null | awk '{print $1}')"
-	cli_bin="$(command -v bullseye)"
-	if [[ "$listen_bin" != "$cli_bin" ]]; then
-		echo "release-publish: daemon listens as ${listen_bin:-?}, CLI is ${cli_bin:-?}" >&2
+	if [[ "$listen_bin" != "$expected_bin" ]]; then
+		echo "release-publish: daemon listens as ${listen_bin:-?}, launcher selected ${expected_bin:-?}" >&2
+		exit 1
+	fi
+	daemon_build="$("$expected_bin" --version)"
+	cli_build="$(bullseye --version)"
+	if [[ "$daemon_build" != "$cli_build" || "${daemon_build#bullseye }" != "$want_version "* ]]; then
+		echo "release-publish: daemon binary reports '$daemon_build', expected CLI '$cli_build' for $want_version" >&2
 		exit 1
 	fi
 	echo "release-publish: daemon on :${port} pid ${pid} (${listen_bin}) — CLI ${want_version}" >&2

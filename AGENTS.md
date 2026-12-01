@@ -23,6 +23,9 @@ cargo build --no-default-features
 
 Rust edition 2024, toolchain 1.94+.
 
+Long verification and release jobs use Pueue group `bullseye` (one worker),
+so tasks sharing this checkout and the formal-model state directory run serially.
+
 The local gate and release packaging also require `uv` and
 `cargo install --locked cargo-bundle-licenses --version 5.0.0`.
 After dependency changes, regenerate `THIRDPARTY.txt` with
@@ -123,8 +126,11 @@ evicts any other owner of the port, and loads it. Restart it with
 `launchctl kickstart -k gui/$(id -u)/com.marcelocantos.bullseye` (or
 `svc restart bullseye` where the `svc` helper is installed); check it with
 `launchctl print gui/$(id -u)/com.marcelocantos.bullseye`. It logs to
-`~/.local/var/log/bullseye.log`. The program runs the **Homebrew** binary, so a
-tree build never squats the shared port — every agent on the machine
+`~/.local/var/log/bullseye.log`. The program runs the **Homebrew** release,
+using a fixed signed copy under `~/.local/libexec/pinned/bullseye` where
+`daemon-pin` is available (refreshed from Homebrew on startup). Inspect the
+selected executable with `launchd/run-bullseye.sh --print-bin`. A tree
+build never squats the shared port — every agent on the machine
 talks to that one process, and unreleased tool schemas must not reach
 them. To run unreleased code, set `BULLSEYE_BIN` and a different
 `BULLSEYE_ADDR`.
