@@ -114,14 +114,10 @@ pub fn is_postponed(t: &crate::schema::Target, today: chrono::NaiveDate) -> bool
     {
         return true;
     }
-    if t.postpone_predicate
+    t.postpone_predicate
         .as_ref()
         .is_some_and(|p| !p.trim().is_empty())
         && t.postponed_until.is_none_or(|u| u <= today)
-    {
-        return true;
-    }
-    false
 }
 
 /// Active targets excluded from the local frontier because another
