@@ -22,7 +22,7 @@
 //!
 //! **References.** With the `completions` and `links` scopes, `complete`
 //! requests suggest targets for `@T10` in the composer and `surface`
-//! requests with `scope: "link"` answer the card for a `bullseye:`
+//! requests with `scope: "link"` answer the card for a `bullseye://`
 //! reference; [`crate::t3_references`] owns both.
 //!
 //! **Writes go through the MCP path.** Subscriptions only read, through
@@ -247,7 +247,7 @@ pub enum ClientMessage {
         source_id: String,
         query: String,
     },
-    /// The card for a `bullseye:` reference; it carries no workspace.
+    /// The card for a `bullseye://` reference; it carries no workspace.
     LinkCard {
         request_id: String,
         url: String,

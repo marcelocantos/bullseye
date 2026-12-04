@@ -892,7 +892,7 @@ fn enabled_daemon_advertises_the_agreed_manifest_and_answers_the_probe() {
     assert!(head.contains("content-type: application/json"), "{head}");
     assert_eq!(
         body,
-        r#"{"protocol":1,"id":"github.com/marcelocantos/bullseye","name":"Bullseye","scopes":["thread","environment","links","completions"],"links":[{"id":"target","prefix":"bullseye:","click":"card"}],"completions":[{"id":"target","trigger":"@","label":"Targets","prefix":"target","match":"^(🎯)?[Tt]\\d[\\d.]*$"}]}"#
+        r#"{"protocol":1,"id":"github.com/marcelocantos/bullseye","name":"Bullseye","scopes":["thread","environment","links","completions"],"links":[{"id":"target","prefix":"bullseye://","click":"card"}],"completions":[{"id":"target","trigger":"@","label":"Targets","prefix":"target","match":"^(🎯)?[Tt]\\d[\\d.]*$"}]}"#
     );
 
     // A browser's request is refused, probe or not.
@@ -1621,7 +1621,7 @@ fn completions_suggest_targets_whose_references_open_their_cards() {
     assert_eq!(items[1]["exact"], false);
     assert_eq!(items[0]["label"], "🎯T1");
     assert_eq!(items[0]["detail"], "T1");
-    let url = format!("bullseye:{}#T1", ws.display());
+    let url = format!("bullseye://{}#T1", ws.display());
     assert_eq!(items[0]["insert"]["link"]["url"], url.as_str());
     assert_eq!(items[0]["insert"]["link"]["text"], "🎯T1");
 
@@ -1637,13 +1637,16 @@ fn completions_suggest_targets_whose_references_open_their_cards() {
     assert_eq!(card["surface"]["title"], "🎯T1 T1");
     assert_err(
         &client
-            .request(link_card(2, "bullseye:/nowhere/at/all#T1"))
+            .request(link_card(2, "bullseye:///nowhere/at/all#T1"))
             .0,
         "not on this machine",
     );
     assert_err(
         &client
-            .request(link_card(3, &format!("bullseye:{}/../ws#T1", ws.display())))
+            .request(link_card(
+                3,
+                &format!("bullseye://{}/../ws#T1", ws.display()),
+            ))
             .0,
         "malformed",
     );
@@ -1677,7 +1680,7 @@ fn references_to_repo_keyed_ledgers_name_the_remote() {
         .as_str()
         .expect("url")
         .to_string();
-    assert_eq!(url, "bullseye:github.com/example/refs-test#T1");
+    assert_eq!(url, "bullseye://github.com/example/refs-test#T1");
     let (card, _) = client.request(link_card(1, &url));
     assert_ok(&card);
     assert!(

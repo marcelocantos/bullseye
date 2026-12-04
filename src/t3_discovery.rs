@@ -132,7 +132,7 @@ pub fn probe_body() -> String {
     format!(
         "{{\"protocol\":{MANIFEST_PROTOCOL},\"id\":\"{PLUGIN_ID}\",\"name\":\"{PLUGIN_NAME}\",\
          \"scopes\":[\"thread\",\"environment\",\"links\",\"completions\"],\
-         \"links\":[{{\"id\":\"target\",\"prefix\":\"bullseye:\",\"click\":\"card\"}}],\
+         \"links\":[{{\"id\":\"target\",\"prefix\":\"bullseye://\",\"click\":\"card\"}}],\
          \"completions\":[{{\"id\":\"target\",\"trigger\":\"@\",\"label\":\"Targets\",\
          \"prefix\":\"target\",\"match\":\"^(🎯)?[Tt]\\\\d[\\\\d.]*$\"}}]}}"
     )

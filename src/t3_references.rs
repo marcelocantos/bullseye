@@ -6,14 +6,14 @@
 //! T3 asks plugins with the `completions` scope for suggestions as the
 //! user types `@T10` or `@target:…`. Bullseye answers with the thread
 //! workspace's targets, each inserted as a link in its own scheme,
-//! `bullseye:<ledger>#<id>`, which the `links` scope claims so the
+//! `bullseye://<ledger>#<id>`, which the `links` scope claims so the
 //! reference shows the target's card while typing and after sending.
 //!
 //! A reference must stand on its own: card requests carry no thread or
 //! workspace. A repo-keyed ledger is named by its remote identity
-//! (`bullseye:github.com/acme/repo#T10`), so every clone resolves it; any
-//! other ledger by the absolute directory holding it
-//! (`bullseye:/work/repo#T10`).
+//! (`bullseye://github.com/acme/repo#T10`), so every clone resolves it;
+//! any other ledger by the absolute directory holding it
+//! (`bullseye:///work/repo#T10`).
 
 use std::path::{Component, Path, PathBuf};
 
@@ -28,7 +28,7 @@ use crate::t3_plugin::{MAX_ID_UNITS, clip, line};
 
 /// The scheme Bullseye's references use; T3 gives it to the first plugin
 /// that claims it.
-pub const SCHEME: &str = "bullseye:";
+pub const SCHEME: &str = "bullseye://";
 /// The completion source Bullseye declares, and its `@target:` prefix.
 pub const SOURCE_ID: &str = "target";
 /// T3 contract: suggestions in one completion answer.
@@ -194,11 +194,11 @@ mod tests {
     #[test]
     fn refuses_references_that_leave_their_tree() {
         for url in [
-            "bullseye:../../etc#T1",
-            "bullseye:github.com/../x#T1",
-            "bullseye:/tmp/../etc#T1",
-            "bullseye:github.com/a/b",
-            "bullseye:github.com/a/b#",
+            "bullseye://../../etc#T1",
+            "bullseye://github.com/../x#T1",
+            "bullseye:///tmp/../etc#T1",
+            "bullseye://github.com/a/b",
+            "bullseye://github.com/a/b#",
             "https://example.com/#T1",
         ] {
             assert!(resolve(url).is_err(), "{url}");
