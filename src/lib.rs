@@ -33,6 +33,7 @@ pub mod store;
 pub mod t3_discovery;
 pub mod t3_panels;
 pub mod t3_plugin;
+pub mod t3_references;
 pub mod tools;
 pub mod version;
 

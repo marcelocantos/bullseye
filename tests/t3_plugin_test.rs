@@ -892,7 +892,7 @@ fn enabled_daemon_advertises_the_agreed_manifest_and_answers_the_probe() {
     assert!(head.contains("content-type: application/json"), "{head}");
     assert_eq!(
         body,
-        r#"{"protocol":1,"id":"github.com/marcelocantos/bullseye","name":"Bullseye","scopes":["thread","environment"]}"#
+        r#"{"protocol":1,"id":"github.com/marcelocantos/bullseye","name":"Bullseye","scopes":["thread","environment","links","completions"],"links":[{"id":"target","prefix":"bullseye:","click":"card"}],"completions":[{"id":"target","trigger":"@","label":"Targets","prefix":"target","match":"^(🎯)?[Tt]\\d[\\d.]*$"}]}"#
     );
 
     // A browser's request is refused, probe or not.
@@ -1587,4 +1587,104 @@ fn environment_panel_dedups_ledgers_and_orders_by_due_date() {
     // An environment without any ledger has no panel.
     env_subscribe(&mut client, "empty", &[project("pn", "None", &none)], None);
     assert_eq!(client.await_snapshot_for("empty")["panels"], json!([]));
+}
+
+fn complete(n: u32, cwd: &Path, query: &str) -> Value {
+    json!({
+        "type": "complete", "requestId": format!("c{n}"), "scope": "thread", "threadId": "th",
+        "cwd": cwd, "sourceId": "target", "query": query,
+    })
+}
+
+fn link_card(n: u32, url: &str) -> Value {
+    json!({
+        "type": "surface", "requestId": format!("k{n}"), "scope": "link", "linkId": "target",
+        "url": url,
+    })
+}
+
+#[test]
+fn completions_suggest_targets_whose_references_open_their_cards() {
+    let daemon = Daemon::start(&["--t3-plugin"], &[]);
+    let ws = daemon.ledger("ws", 12);
+    let mut client = daemon.connect();
+
+    let (result, _) = client.request(complete(1, &ws, "T1"));
+    assert_ok(&result);
+    let items = result["completions"]["items"]
+        .as_array()
+        .expect("items")
+        .clone();
+    let ids: Vec<&str> = items.iter().map(|i| i["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["T1", "T10", "T11", "T12"]);
+    assert_eq!(items[0]["exact"], true);
+    assert_eq!(items[1]["exact"], false);
+    assert_eq!(items[0]["label"], "🎯T1");
+    assert_eq!(items[0]["detail"], "T1");
+    let url = format!("bullseye:{}#T1", ws.display());
+    assert_eq!(items[0]["insert"]["link"]["url"], url.as_str());
+    assert_eq!(items[0]["insert"]["link"]["text"], "🎯T1");
+
+    // Case and a pasted 🎯 do not matter; a miss is an empty answer.
+    let (lower, _) = client.request(complete(2, &ws, "🎯t12"));
+    assert_eq!(lower["completions"]["items"][0]["id"], "T12");
+    let (none, _) = client.request(complete(3, &ws, "T99"));
+    assert_eq!(none["completions"]["items"], json!([]));
+
+    // The inserted reference opens the target's card with no workspace.
+    let (card, _) = client.request(link_card(1, &url));
+    assert_ok(&card);
+    assert_eq!(card["surface"]["title"], "🎯T1 T1");
+    assert_err(
+        &client
+            .request(link_card(2, "bullseye:/nowhere/at/all#T1"))
+            .0,
+        "not on this machine",
+    );
+    assert_err(
+        &client
+            .request(link_card(3, &format!("bullseye:{}/../ws#T1", ws.display())))
+            .0,
+        "malformed",
+    );
+    let mut unknown = complete(4, &ws, "T1");
+    unknown["sourceId"] = json!("other");
+    assert_err(&client.request(unknown).0, "Unknown completion source");
+    client.assert_quiet("completions and cards never write");
+}
+
+#[test]
+fn references_to_repo_keyed_ledgers_name_the_remote() {
+    let daemon = Daemon::start(&["--t3-plugin"], &[]);
+    let clone = daemon.dir("clone");
+    git(&clone, &["init", "-q"]);
+    git(
+        &clone,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/refs-test.git",
+        ],
+    );
+    daemon.cli(&clone, &["open", "--location", "external"]);
+    daemon.track(&clone, "T1");
+    let mut client = daemon.connect();
+
+    let (result, _) = client.request(complete(1, &clone, "T1"));
+    assert_ok(&result);
+    let url = result["completions"]["items"][0]["insert"]["link"]["url"]
+        .as_str()
+        .expect("url")
+        .to_string();
+    assert_eq!(url, "bullseye:github.com/example/refs-test#T1");
+    let (card, _) = client.request(link_card(1, &url));
+    assert_ok(&card);
+    assert!(
+        card["surface"]["title"]
+            .as_str()
+            .unwrap()
+            .starts_with("🎯T1"),
+        "{card}"
+    );
 }

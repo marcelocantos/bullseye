@@ -148,7 +148,7 @@ impl EnvFilter {
 }
 
 /// Natural ordering key: `T2` before `T10`, `T1` before `T1.1`.
-fn id_key(id: &str) -> Vec<u64> {
+pub(crate) fn id_key(id: &str) -> Vec<u64> {
     let mut runs = Vec::new();
     let mut current: Option<u64> = None;
     for c in id.chars() {
@@ -811,7 +811,11 @@ fn surface_budget() -> usize {
     MAX_FRAME_BYTES - FRAME_MARGIN_BYTES
 }
 
-fn details_surface(file: &TargetsFile, id: &str, today: NaiveDate) -> Result<Value, String> {
+pub(crate) fn details_surface(
+    file: &TargetsFile,
+    id: &str,
+    today: NaiveDate,
+) -> Result<Value, String> {
     let t = subject(file, id)?;
     let mut budget = surface_budget();
     let field = |label: &str, value: String, tone: &str| json!({"label": label, "value": line(&value, MAX_TEXT_UNITS), "tone": tone});
