@@ -28,7 +28,10 @@ build_one() {
 	# local builds, so one macOS privacy grant covers both.
 	if [[ $triple == *-apple-darwin ]]; then
 		scripts/sign.sh com.marcelocantos.bullseye "$STAGE/bullseye"
-		if ! codesign --display --verbose=2 "$STAGE/bullseye" 2>&1 | grep -qx "TeamIdentifier=N29CRQ669R"; then
+		# Captured, not piped: under pipefail, grep -q exiting at the first match can SIGPIPE
+		# codesign and fail a correctly signed binary (v0.63.0's first packaging run).
+		sig=$(codesign --display --verbose=2 "$STAGE/bullseye" 2>&1) || sig=""
+		if ! grep -qx "TeamIdentifier=N29CRQ669R" <<<"$sig"; then
 			echo "release-package: bullseye is not signed with Canticode's Developer ID; not packaging it" >&2
 			exit 1
 		fi
