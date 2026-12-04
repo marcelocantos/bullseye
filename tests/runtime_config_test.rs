@@ -331,7 +331,10 @@ fn a_plain_serve_reads_the_default_file_and_serves_its_plugin_and_ledger_locatio
     );
     let (headers, body) = http(port, "/plugins/t3", None, None);
     assert!(headers.starts_with("HTTP/1.1 200"));
-    assert_eq!(response(&body)["scopes"], json!(["thread", "environment"]));
+    assert_eq!(
+        response(&body)["scopes"],
+        json!(["thread", "environment", "links", "completions"])
+    );
     let manifest = home.join("xdg-data/t3code/plugins/github.com+marcelocantos+bullseye.json");
     let deadline = Instant::now() + DEADLINE;
     while !manifest.exists() {

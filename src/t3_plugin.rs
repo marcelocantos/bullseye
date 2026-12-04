@@ -20,6 +20,11 @@
 //! gets the `due` panel across every project, each ledger counted once
 //! however many projects share it.
 //!
+//! **References.** With the `completions` and `links` scopes, `complete`
+//! requests suggest targets for `@T10` in the composer and `surface`
+//! requests with `scope: "link"` answer the card for a `bullseye:`
+//! reference; [`crate::t3_references`] owns both.
+//!
 //! **Writes go through the MCP path.** Subscriptions only read, through
 //! [`crate::store::discover_anywhere_readonly`], which never moves a
 //! ledger. Row actions (due date, defer, park, abandon, reopen) write,
@@ -101,6 +106,10 @@ const MAX_VALUE_FIELDS: usize = 64;
 const MAX_PROJECTS: usize = 1000;
 /// T3 contract: filters per subscribe request.
 const MAX_REQUEST_FILTERS: usize = 100;
+/// T3 contract: the longest query a completion source sees.
+const MAX_QUERY_UNITS: usize = 64;
+/// T3 contract: a link card request's URL.
+const MAX_URL_UNITS: usize = 8192;
 /// Longest accepted `cwd`, in bytes (PATH_MAX on the platforms we ship).
 const MAX_CWD_BYTES: usize = 4096;
 
@@ -231,6 +240,18 @@ pub enum ClientMessage {
         subscription_id: String,
     },
     Request(Request),
+    /// Suggestions for a composer query in a thread's workspace.
+    Complete {
+        request_id: String,
+        cwd: PathBuf,
+        source_id: String,
+        query: String,
+    },
+    /// The card for a `bullseye:` reference; it carries no workspace.
+    LinkCard {
+        request_id: String,
+        url: String,
+    },
     /// A request with a usable `requestId` but unusable fields: answered
     /// with an error result rather than by closing the socket.
     Invalid {
@@ -426,6 +447,25 @@ fn parse_request(msg: &Value, request_id: String, surface: bool) -> Result<Reque
     })
 }
 
+/// The workspace, source and query of a `complete` request.
+fn parse_complete(msg: &Value) -> Result<(PathBuf, String, String), String> {
+    let Scope::Thread { cwd } = parse_scope(msg)? else {
+        return Err("completions are answered for a thread's workspace".into());
+    };
+    let source_id = id_field(msg, "sourceId")?;
+    if source_id != crate::t3_references::SOURCE_ID {
+        return Err(format!(
+            "Unknown completion source `{}`.",
+            clip(&source_id, 64)
+        ));
+    }
+    let query = string_field(msg, "query")?;
+    if utf16_len(query) > MAX_QUERY_UNITS {
+        return Err("`query` is too long".into());
+    }
+    Ok((cwd, source_id, query.to_string()))
+}
+
 /// Validate one incoming text frame.
 ///
 /// Unknown extra fields are ignored so a newer T3 can add to the
@@ -441,6 +481,31 @@ pub fn parse_client_message(text: &str) -> Result<ClientMessage, String> {
             subscription_id: id_field(&msg, "subscriptionId")?,
         }),
         "subscribe" => parse_subscribe(&msg).map(ClientMessage::Subscribe),
+        "complete" => {
+            let request_id = id_field(&msg, "requestId")?;
+            Ok(match parse_complete(&msg) {
+                Ok((cwd, source_id, query)) => ClientMessage::Complete {
+                    request_id,
+                    cwd,
+                    source_id,
+                    query,
+                },
+                Err(error) => ClientMessage::Invalid { request_id, error },
+            })
+        }
+        "surface" if msg.get("scope").and_then(Value::as_str) == Some("link") => {
+            let request_id = id_field(&msg, "requestId")?;
+            Ok(match string_field(&msg, "url") {
+                Ok(url) if utf16_len(url) <= MAX_URL_UNITS => ClientMessage::LinkCard {
+                    request_id,
+                    url: url.to_string(),
+                },
+                _ => ClientMessage::Invalid {
+                    request_id,
+                    error: "`url` must be a bounded string".into(),
+                },
+            })
+        }
         kind @ ("action" | "surface") => {
             let request_id = id_field(&msg, "requestId")?;
             Ok(
@@ -641,6 +706,36 @@ async fn serve_connection(mut socket: WebSocket, _slot: OwnedSemaphorePermit) {
                     }
                     Ok(ClientMessage::Invalid { request_id, error }) => {
                         if send(&mut socket, result_frame(&request_id, Err(error))).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(ClientMessage::Complete { request_id, cwd, query, .. }) => {
+                        let outcome = tokio::task::spawn_blocking(move || {
+                            crate::t3_references::completions(&cwd, &query)
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("The request failed inside Bullseye.".into()));
+                        let frame = match outcome {
+                            Ok(items) => json!({
+                                "type": "result", "requestId": request_id, "ok": true,
+                                "completions": {"items": items},
+                            })
+                            .to_string(),
+                            Err(error) => result_frame(&request_id, Err(error)),
+                        };
+                        if send(&mut socket, frame).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(ClientMessage::LinkCard { request_id, url }) => {
+                        let day = today();
+                        let outcome = tokio::task::spawn_blocking(move || {
+                            crate::t3_references::card(&url, day)
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("The request failed inside Bullseye.".into()))
+                        .map(|surface| Reply { surface: Some(surface), close: false, mutated: false });
+                        if send(&mut socket, result_frame(&request_id, outcome)).await.is_err() {
                             return;
                         }
                     }
