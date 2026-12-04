@@ -30,6 +30,13 @@ panel, **Targets by due date**, across every project of the T3 environment.
 Rows can be scheduled (due date), deferred, parked, abandoned with a reason,
 reopened, and handed to the thread's agent; every such change is an ordinary
 ledger mutation.
+With T3 Code+ 0.8.0 or later, Bullseye also answers the composer: typing
+`@T10` (or `@target:` and part of a title) suggests the thread workspace's
+targets, and the inserted reference, a `bullseye://` link such as
+`bullseye://github.com/acme/repo#T10`, shows the target's card on hover and
+in the sent message. T3 asks the user to allow these (completions and link
+cards) once. A `bullseye://` link names a repo-keyed ledger by its remote and
+any other ledger by its directory (`bullseye:///work/repo#T10`).
 T3 connects to Bullseye directly; no adapter or additional Node runtime is needed.
 The address is local to the T3 server's machine.
 
