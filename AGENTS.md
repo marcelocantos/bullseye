@@ -23,8 +23,8 @@ cargo build --no-default-features
 
 Rust edition 2024, toolchain 1.94+.
 
-Long verification and release jobs use Pueue group `bullseye` (one worker),
-so tasks sharing this checkout and the formal-model state directory run serially.
+Long verification and release jobs run as cv jobs in pool `bullseye`
+(`cv -d -pool bullseye`, one at a time), so tasks sharing this checkout and the formal-model state directory run serially.
 
 The local gate and release packaging also require `uv` and
 `cargo install --locked cargo-bundle-licenses --version 5.0.0`.
