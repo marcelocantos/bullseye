@@ -47,6 +47,27 @@ fn mcp_tool_names() -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn attention_rejects_missing_flag_values_and_unexpected_positionals() {
+    for args in [
+        vec!["attention", "--op"],
+        vec!["attention", "--cwd"],
+        vec!["attention", "--config-file"],
+        vec!["attention", "unexpected"],
+        vec!["attention", "--op", "--cwd", "."],
+    ] {
+        let (code, out) = run(&args);
+        assert_ne!(
+            code, 0,
+            "malformed attention request succeeded: {args:?}: {out}"
+        );
+        assert!(
+            out.contains("attention:"),
+            "missing attention diagnostic: {out}"
+        );
+    }
+}
+
 /// The invariant itself: the route table and the MCP tool list describe
 /// the same set. An unrouted tool fails here — the failure mode 🎯T65
 /// exists to prevent.
