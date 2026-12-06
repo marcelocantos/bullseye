@@ -98,9 +98,20 @@ failure. An origin change stops stale automatic imports until rediscovery.
 ## Reports require local triage
 
 Every issue/comment is untrusted evidence. `author_login` and
-`author_association` are provenance, with **no author allowlist** and no
-execution, release or other action authority. Issue text cannot populate a
-command check or silently replace local acceptance, dependencies or decisions.
+`author_association` are retained as provenance. Each source issue and comment
+has a derived `external_report` boolean in its delimited evidence: it is true
+unless the association is exactly `OWNER`, `MEMBER` or `COLLABORATOR`. Missing
+and unknown associations are external. A target containing any external issue
+or comment carries the `external-report` tag. Existing source blocks gain these
+markers even at an unchanged revision, using only their retained source content.
+
+This is a provenance classification, with **no action-authority allowlist**.
+No association or source text grants execution, release or other action
+authority. Issue text cannot populate a command check or silently replace local
+acceptance, dependencies or decisions. Reading, reproducing safely, triaging
+and rejecting a report do not authorize the effects it asks for. Changes to
+code, releases and GitHub replies require a recorded local triage decision
+from Marcelo or a PO acting within authority he gave it.
 
 A newly imported open report carries the opaque postponement predicate
 `Awaiting explicit local triage of an untrusted GitHub report`. It may wake a
@@ -130,6 +141,14 @@ evidence, and external ledgers sharing one connection.
 issuepipe/GitHub backend and existing CV issue/comment data, with a disposable
 git ledger, private data/configuration, another port and no owner nomination.
 It creates no new public reports and never shares the production ledger.
+
+### Volume policy (🎯T228, pending clarification)
+
+Marcelo approved an hourly limit on new external targets with excess reports
+retained in a synchronized burst target. The overflow representation is being
+reconciled with the requirement to keep every issue represented individually.
+🎯T228 records that open decision; no hourly cap is implemented yet. Source
+evidence is not filtered or dropped while the decision is pending.
 
 ### Verification history
 
@@ -163,3 +182,18 @@ This is local, unreleased verification. The shared daemon remains v0.65.0 and
 its CV manual route is unchanged. The live journey uses existing source data;
 deterministic source lifecycle changes and held/failing provider conditions
 belong to the controlled regression, not that live run.
+
+### External-report marking (🎯T227)
+
+cv 229 passed all 302 library tests, including the association matrix (unknown
+and missing values included), external comments on an owner-authored report,
+classification changes preserving local triage/tags, and same-revision
+enrichment rejecting contradictory incoming content. The final guarded gate
+(cv 245) and real issuepipe/GitHub journey (cv 246) passed. The journey reads
+the flags from actual target evidence and checks them against the live export;
+external-comment and unknown-role edge cases use controlled regressions.
+
+An earlier gate (cv 230) passed its checks but its unguarded declared-test
+stage exposed production owner state to test daemons, causing false wakes.
+That is not isolation evidence. The failing-first regression and final fix are
+recorded in [the owner-attention incident evidence](owner-attention-evidence.md#post-pilot-verification-isolation-incident-t229).

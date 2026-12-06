@@ -136,10 +136,12 @@ fn abrupt_client_disconnects_do_not_kill_the_server() {
 
     const PORT: u16 = 18791;
     let addr = format!("127.0.0.1:{PORT}");
+    let data = tempfile::tempdir().unwrap();
 
     let mut server = Command::new(BIN)
         .env("BULLSEYE_GITHUB_AUTO_LINK", "0")
-        .arg("--no-config")
+        .env("BULLSEYE_DATA_DIR", data.path())
+        .args(["--no-config", "--no-t3-plugin", "--no-commit-mode"])
         .args(["serve", "--addr", &addr])
         .stdout(Stdio::null())
         .stderr(Stdio::null())

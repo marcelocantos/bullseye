@@ -224,3 +224,39 @@ already deleted at the owner's request when cleanup checked for it; the CV
 production task and route remain enabled. CV declared stranded-work detection
 unit-tested rather than live-proven; the live observer slice here proves
 `missed_delivery` and its healthy control.
+
+## Post-pilot verification isolation incident (🎯T229)
+
+On 2026-12-06, CV reported unchanged-context wakes
+`bullseye-794b7ff029a99a6b455849a07ace3f27a3aa17beac9ec80ca56ab882c5915079`
+at 19:38:10 AEDT and
+`bullseye-a4349edb3b05ee289e1c6dbde9ff4fad0a4713f056794f863b77833c2561b2b7`
+at 19:39:12. Both named GH1162403821-10 and GH1162403821-11. The CV ledger
+had not changed, and the PO correctly recorded no new dispositions.
+
+The verification run exposed an isolation defect. HTTP/SIGPIPE test helpers
+selected private ports but inherited the real Bullseye data root. The gate's
+declared `cargo test --workspace` ran outside the empty-root wrapper. Those
+unreleased daemons could therefore read and write the production owner route's
+observation state. The new external-report renderer and installed v0.65.0
+normalized the same context differently, allowing competing processes to
+alternate its baseline. The installed daemon itself remained PID 53386.
+
+An empty-directory probe (cv 239) passed because the observer skips a missing
+route file; it did not decide this case. A populated private route-file canary
+reproduced the inherited-state rewrite in cv 241 (the exact test failed).
+After the helpers gained owned temporary data roots, cv 244 passed the same
+populated-state regression. Declared checks now also run through
+`scripts/test-isolated.py --command`, so their nested processes inherit a
+private, guarded root. A planted write failed that guard; a clean command
+passed. Both branches ran against disposable data.
+
+The final `make gate-checks` (cv 245) passed formatting, Clippy, all isolated
+tests and every declared check, including the new populated-state regression.
+The signed-binary real issuepipe journey (cv 246) also passed. At 19:51:22 AEDT,
+production still showed 14 delivered events, last sent at 19:40:12, with no
+queued or pending event: more than eleven quiet minutes, spanning the guarded
+gate and journey. The CV ledger's file SHA-1 remained
+`80fc6d5a756b78f2124b264d381201604e93cda1`, matching the PO's report and HEAD.
+No route was disabled, no pending report was discarded, and no installed
+daemon restart, patch or release was needed to stop the interference.
