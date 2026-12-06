@@ -84,7 +84,7 @@ and an elapsed date never silently satisfies an opaque predicate (🎯T50).
 
 Reports coalesce by target and condition during the route's minimum interval.
 One immutable in-flight report and one coalesced successor are retained. A
-report contains at most 200 reasons and states how many were omitted; the PO
+report contains at most 200 reasons within a 512 KiB reason budget and states how many were omitted; the PO
 must inspect the ledger. Target names/predicates in reports are bounded.
 
 ## Delivery and restart policy
