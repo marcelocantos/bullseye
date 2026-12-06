@@ -199,7 +199,7 @@ async fn main() -> SdkResult<()> {
                 }
                 if has_flag(args, "--help") {
                     println!(
-                        "bullseye attention [--cwd DIR] [--op status|configure|disable] [--config-file FILE]\nConfigure a ledger-scoped PO webhook. The YAML file supplies owner_thread, webhook_file, optional due_soon_days, min_interval_secs, check_ins and mirror. See docs/owner-attention.md."
+                        "bullseye attention [--cwd DIR] [--op status|configure|disable|disposition] [--config-file FILE]\nConfigure a ledger-scoped PO webhook or record a report disposition. Configure supplies owner_thread, webhook_file, optional due_soon_days, min_interval_secs, check_ins and mirror. Disposition supplies target, report_id, decision, reason, optional evidence and wake_id. See docs/owner-attention.md."
                     );
                     process::exit(0);
                 }

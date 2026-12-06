@@ -1104,7 +1104,7 @@ pub struct ApplyTool {
 
 #[mcp_tool(
     name = "bullseye_attention",
-    description = "Nominate a ledger's product-owner attention route. op=status (default), configure (config is YAML/JSON with owner_thread, webhook_file, optional due_soon_days, min_interval_secs, check_ins and mirror), or disable. Routes, observations and outbox are private local configuration, never ledger edits. Delivery is informational and grants no shipping authority."
+    description = "Manage a ledger's product-owner attention. op=status (default), configure (config is YAML/JSON with owner_thread, webhook_file, optional due_soon_days, min_interval_secs, check_ins and mirror), disable, or disposition (config: target, report_id, decision, reason, optional evidence list and wake_id). Disposition upserts one structured PO record per report on its target without waking the PO; identical retries are no-ops. Other intent and source evidence remain observable. Routes and outbox are private local configuration. Delivery grants no shipping authority."
 )]
 #[derive(Debug, serde::Deserialize, serde::Serialize, JsonSchema)]
 pub struct AttentionTool {

@@ -77,6 +77,50 @@ edits; receiving a report alone requires no ledger write or acknowledgement.
 Invalid/unavailable ledgers retain the previous valid observation and expose a
 status error; they do not manufacture removals.
 
+### Record a PO disposition without a self-wake (v0.65.0)
+
+Use `bullseye_attention` with `op: disposition` and `config` containing this
+YAML/JSON payload, or `bullseye attention --cwd DIR --op disposition
+--config-file disposition.json`:
+
+```json
+{
+  "target": "GH1162403821-10",
+  "report_id": "I_kwDORUjf7c8AAAABlqnW-A",
+  "decision": "accepted",
+  "reason": "Verified the report and retained its comment evidence.",
+  "evidence": ["https://github.com/marcelocantos/cv/issues/10#issuecomment-7452165586"],
+  "wake_id": "bullseye-<event_id>"
+}
+```
+
+`target`, `report_id`, `decision` and `reason` are required. `evidence` and
+`wake_id` are optional. Choose a stable report correlation: an issue node ID,
+an external report's target ID, or an observer's finding key. A wake can batch
+several reports, so its event ID is separate from report identity.
+
+The operation requires a nominated route, stamps its `owner_thread`, and
+atomically upserts one record per `report_id` on that target. Identical retries
+return `changed: false` without rewriting the ledger or committing anything.
+Updates replace that record and retain its creation time. The record has a
+`decision` object containing the supplied decision, reason, evidence and wake ID,
+plus UTC Unix-second `created_at` and `updated_at` timestamps.
+
+Records live in a managed JSON block delimited by
+`<!-- bullseye:po-dispositions:v1 -->` and `<!-- /bullseye:po-dispositions -->`
+inside target context, preserving compatibility with schema-7 writers. Callers
+use the operation rather than composing this block. Only validated managed
+records are excluded from observation; malformed or unknown blocks remain
+observable and cannot be overwritten by this operation. Limits are 1024 reports
+and 256 KiB per block; decisions are at most 128 bytes, reasons 16 KiB, report
+IDs and wake IDs 256 bytes, and evidence has at most 32 references of 4096 bytes.
+
+This operation changes no target status, tags or other intent, and never
+advances the observer's baseline. Unseen concurrent intent edits and new source
+comments therefore still wake the PO. Use it for the PO's report bookkeeping;
+ordinary intent edits remain observable regardless of their author. Route
+nomination is attribution, not an authentication boundary or release authority.
+
 An overdue target generates one due event per due-date transition, rather than
 one per scan or overdue day. A changed due date or a genuine reactivation can
 create a new condition. Missed periodic intervals coalesce into one check-in;
