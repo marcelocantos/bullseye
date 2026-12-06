@@ -1,0 +1,549 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+//! Local issuepipe long-polls never occupy the clock observer or routing lock.
+//! A cursor advances after ledger persistence; replay after a crash is safe.
+
+use super::*;
+use std::sync::Arc;
+use tokio::{sync::Notify, task::JoinHandle};
+
+const SOURCE_TIMEOUT_SECONDS: u64 = 70; // Provider holds a request for at most 60s.
+const SOURCE_RETRY_SECONDS: u64 = 1;
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Export {
+    repo_id: i64,
+    revision: u64,
+    issues: Vec<crate::github_issues::MasterIssue>,
+}
+
+pub(super) struct Workers {
+    path: PathBuf,
+    changed: Arc<Notify>,
+    tasks: BTreeMap<(PathBuf, i64), (OwnerConfig, JoinHandle<()>)>,
+}
+
+impl Workers {
+    pub(super) fn new(path: PathBuf, changed: Arc<Notify>) -> Self {
+        Self {
+            path,
+            changed,
+            tasks: BTreeMap::new(),
+        }
+    }
+
+    pub(super) async fn refresh(&mut self) -> Result<(), String> {
+        let path = self.path.clone();
+        let wanted = tokio::task::spawn_blocking(move || {
+            let document = read_document(&path)?;
+            let mut wanted = BTreeMap::new();
+            for (ledger, watch) in document.routes {
+                if watch.config.validate().is_ok()
+                    && let Some(mirror) = &watch.config.mirror
+                    && mirror.long_poll
+                {
+                    for repo in &mirror.repo_ids {
+                        wanted.insert((ledger.clone(), *repo), watch.config.clone());
+                    }
+                }
+            }
+            if wanted.len() > MAX_MIRROR_WORKERS {
+                return Err("total mirror repo limit exceeded".to_string());
+            }
+            Ok(wanted)
+        })
+        .await
+        .map_err(|_| "source configuration task failed")??;
+        self.tasks.retain(|key, (config, task)| {
+            if wanted.get(key) == Some(config) && !task.is_finished() {
+                true
+            } else {
+                task.abort();
+                false
+            }
+        });
+        for ((ledger, repo), config) in wanted {
+            self.tasks.entry((ledger.clone(), repo)).or_insert_with(|| {
+                let task = tokio::spawn(run(
+                    self.path.clone(),
+                    ledger,
+                    repo,
+                    config.clone(),
+                    self.changed.clone(),
+                ));
+                (config, task)
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        for (_, task) in self.tasks.values() {
+            task.abort();
+        }
+    }
+}
+
+async fn fetch(
+    client: &reqwest::Client,
+    mirror: &Mirror,
+    repo: i64,
+    cursor: Option<u64>,
+    token: String,
+) -> Result<Export, String> {
+    let mut request = client
+        .get(format!(
+            "{}/v1/repos/{repo}/issues",
+            mirror.url.trim_end_matches('/')
+        ))
+        .bearer_auth(token);
+    if let Some(revision) = cursor {
+        request = request.query(&[("wait_after", revision)]);
+    }
+    let mut response = request
+        .send()
+        .await
+        .map_err(|_| "local issuepipe request failed")?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "local issuepipe HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "cannot read local issuepipe export")?
+    {
+        if chunk.len() > (MAX_SOURCE_BYTES as usize).saturating_sub(bytes.len()) {
+            return Err("local issuepipe export exceeds 16 MiB".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let export: Export =
+        serde_json::from_slice(&bytes).map_err(|_| "invalid local issuepipe export")?;
+    if export.repo_id != repo
+        || export
+            .issues
+            .iter()
+            .any(|issue| issue.repo_id != repo || issue.rev > export.revision)
+    {
+        return Err("local issuepipe export identity/revision mismatch".into());
+    }
+    Ok(export)
+}
+
+fn cursor(
+    path: &Path,
+    ledger: &Path,
+    config: &OwnerConfig,
+    repo: i64,
+) -> Result<Option<Option<u64>>, String> {
+    Ok(read_document(path)?
+        .routes
+        .get(ledger)
+        .filter(|watch| &watch.config == config)
+        .map(|watch| watch.observation.mirror_revisions.get(&repo).copied()))
+}
+
+fn apply_export(
+    path: &Path,
+    ledger: &Path,
+    config: &OwnerConfig,
+    export: Export,
+) -> Result<bool, String> {
+    let Some(cursor) = cursor(path, ledger, config, export.repo_id)? else {
+        return Ok(false);
+    };
+    if cursor.is_some_and(|old| export.revision < old) {
+        return Err("local issuepipe revision regressed; cursor retained".into());
+    }
+    // A checkout can roll back ledger evidence without rolling back this
+    // private cursor. Equal-revision complete snapshots must heal that too.
+    let mut projected = load_ledger(ledger)?;
+    let planned = crate::github_issues::apply_issues(
+        &mut projected,
+        &export.issues,
+        Local::now().date_naive(),
+    )?;
+    let mut changed = false;
+    if planned.created > 0 || planned.updated > 0 {
+        // Persist first. A crash before cursor persistence replays this complete
+        // export; per-issue revisions make the ledger update idempotent.
+        let stats = crate::store::with_locked_mutation(ledger, |file| {
+            crate::github_issues::apply_issues(file, &export.issues, Local::now().date_naive())
+        })
+        .map_err(|_| "cannot persist issuepipe evidence; cursor retained")?;
+        changed = stats.created > 0 || stats.updated > 0;
+    }
+    let _lock = lock(path)?;
+    let mut document = read_document(path)?;
+    if let Some(watch) = document.routes.get_mut(ledger)
+        && &watch.config == config
+    {
+        watch
+            .observation
+            .mirror_revisions
+            .entry(export.repo_id)
+            .and_modify(|rev| *rev = (*rev).max(export.revision))
+            .or_insert(export.revision);
+        watch.observation.mirror_errors.remove(&export.repo_id);
+        save(path, &document)?;
+    }
+    Ok(changed)
+}
+
+fn record_error(
+    path: &Path,
+    ledger: &Path,
+    config: &OwnerConfig,
+    repo: i64,
+    error: String,
+) -> Result<(), String> {
+    let _lock = lock(path)?;
+    let mut document = read_document(path)?;
+    if let Some(watch) = document.routes.get_mut(ledger)
+        && &watch.config == config
+    {
+        watch.observation.mirror_errors.insert(repo, error);
+        save(path, &document)?;
+    }
+    Ok(())
+}
+
+async fn run(path: PathBuf, ledger: PathBuf, repo: i64, config: OwnerConfig, changed: Arc<Notify>) {
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(NETWORK_SECONDS))
+        .timeout(Duration::from_secs(SOURCE_TIMEOUT_SECONDS))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => {
+            eprintln!("attention source: cannot create local HTTP client");
+            return;
+        }
+    };
+    let mirror = config.mirror.as_ref().expect("source worker has mirror");
+    loop {
+        let started = tokio::time::Instant::now();
+        let (state_path, source_ledger, source_config) =
+            (path.clone(), ledger.clone(), config.clone());
+        let prepared = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let Some(cursor) = cursor(&state_path, &source_ledger, &source_config, repo)? else {
+                return Ok(None);
+            };
+            let token = secure_text(
+                &source_config
+                    .mirror
+                    .as_ref()
+                    .expect("source worker has mirror")
+                    .token_file,
+            )?;
+            Ok(Some((cursor, token)))
+        })
+        .await
+        .map_err(|_| "source preparation task failed".to_string())
+        .and_then(|r| r);
+        let fetched = match prepared {
+            Ok(Some((current, token))) => fetch(&client, mirror, repo, current, token).await,
+            Ok(None) => return,
+            Err(error) => Err(error),
+        };
+        let result = match fetched {
+            Ok(export) => {
+                let (path, ledger, config) = (path.clone(), ledger.clone(), config.clone());
+                tokio::task::spawn_blocking(move || apply_export(&path, &ledger, &config, export))
+                    .await
+                    .map_err(|_| "source persistence task failed".to_string())
+                    .and_then(|r| r)
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(true) => changed.notify_one(),
+            Ok(false) => {}
+            Err(error) => {
+                let (path, ledger, config) = (path.clone(), ledger.clone(), config.clone());
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    record_error(&path, &ledger, &config, repo, error)
+                })
+                .await
+                .unwrap_or_else(|_| Err("source error task failed".into()))
+                {
+                    eprintln!("attention source: {error}");
+                }
+            }
+        }
+        // A normal unchanged response held for 60s needs no extra delay.
+        // Bound retries and protect against a server returning unchanged
+        // snapshots immediately instead of honoring wait_after.
+        let minimum = Duration::from_secs(SOURCE_RETRY_SECONDS);
+        tokio::time::sleep_until(started + minimum).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::github_issues::MasterIssue;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn setup() -> (tempfile::TempDir, PathBuf, PathBuf, OwnerConfig) {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("bullseye.yaml");
+        std::fs::write(&ledger, include_str!("../../tests/fixtures/bullseye.yaml")).unwrap();
+        let ledger = ledger.canonicalize().unwrap();
+        let path = dir.path().join("state/routes.yaml");
+        let config = OwnerConfig {
+            owner_thread: "test-po".into(),
+            webhook_file: dir.path().join("webhook"),
+            due_soon_days: 3,
+            min_interval_secs: 1,
+            check_ins: BTreeMap::new(),
+            mirror: Some(Mirror {
+                url: "http://127.0.0.1:1".into(),
+                token_file: dir.path().join("token"),
+                repo_ids: BTreeSet::from([42]),
+                interval_secs: 60,
+                long_poll: true,
+            }),
+        };
+        let _lock = lock(&path).unwrap();
+        let mut document = read_document(&path).unwrap();
+        document.routes.insert(
+            ledger.clone(),
+            Watch {
+                observation: Observation {
+                    config_hash: hash(&config),
+                    targets: semantic(&load_ledger(&ledger).unwrap()),
+                    ..Default::default()
+                },
+                config: config.clone(),
+            },
+        );
+        save(&path, &document).unwrap();
+        (dir, path, ledger, config)
+    }
+
+    fn export(revision: u64) -> Export {
+        Export {
+            repo_id: 42,
+            revision,
+            issues: vec![MasterIssue {
+                issue_node_id: "I_stable".into(),
+                repo_id: 42,
+                number: 7,
+                title: "Source evidence".into(),
+                body: "Original evidence".into(),
+                state: "open".into(),
+                rev: revision,
+                ..Default::default()
+            }],
+        }
+    }
+
+    #[test]
+    fn adding_long_poll_preserves_the_legacy_configuration_fingerprint() {
+        // Frozen v0.64.0 struct serialization order, before the optional flag.
+        let legacy = r#"{"owner_thread":"po","webhook_file":"/private/hook","due_soon_days":3,"min_interval_secs":60,"check_ins":{},"mirror":{"url":"http://127.0.0.1:1234","token_file":"/private/token","repo_ids":[42],"interval_secs":60}}"#;
+        let loaded: OwnerConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(serde_json::to_string(&loaded).unwrap(), legacy);
+        assert_eq!(
+            hash(&loaded),
+            format!("{:x}", Sha256::digest(legacy.as_bytes()))
+        );
+    }
+
+    #[test]
+    fn cursor_follows_successful_write_and_replay_does_not_change_evidence() {
+        let (_dir, path, ledger, config) = setup();
+        let original = std::fs::read(&ledger).unwrap();
+        std::fs::write(&ledger, "targets: [broken").unwrap();
+        assert!(apply_export(&path, &ledger, &config, export(1)).is_err());
+        assert_eq!(cursor(&path, &ledger, &config, 42).unwrap(), Some(None));
+        std::fs::write(&ledger, original).unwrap();
+        assert!(apply_export(&path, &ledger, &config, export(1)).unwrap());
+        assert_eq!(cursor(&path, &ledger, &config, 42).unwrap(), Some(Some(1)));
+        let persisted = std::fs::read(&ledger).unwrap();
+        let mut replay = export(1);
+        replay.issues[0].body = "A stale response must not overwrite evidence".into();
+        assert!(!apply_export(&path, &ledger, &config, replay).unwrap());
+        assert_eq!(std::fs::read(&ledger).unwrap(), persisted);
+        // Simulate the crash window after ledger write but before cursor save.
+        let mut document = read_document(&path).unwrap();
+        document
+            .routes
+            .get_mut(&ledger)
+            .unwrap()
+            .observation
+            .mirror_revisions
+            .clear();
+        save(&path, &document).unwrap();
+        assert!(!apply_export(&path, &ledger, &config, export(1)).unwrap());
+        assert_eq!(std::fs::read(&ledger).unwrap(), persisted);
+        assert!(apply_export(&path, &ledger, &config, export(0)).is_err());
+        assert_eq!(cursor(&path, &ledger, &config, 42).unwrap(), Some(Some(1)));
+    }
+
+    #[test]
+    fn unchanged_full_export_restores_evidence_removed_by_checkout() {
+        let (_dir, path, ledger, config) = setup();
+        let before = std::fs::read(&ledger).unwrap();
+        assert!(apply_export(&path, &ledger, &config, export(1)).unwrap());
+        std::fs::write(&ledger, before).unwrap();
+        assert!(apply_export(&path, &ledger, &config, export(1)).unwrap());
+        assert!(load_ledger(&ledger).unwrap().targets.contains_key("GH42-7"));
+        assert_eq!(cursor(&path, &ledger, &config, 42).unwrap(), Some(Some(1)));
+    }
+
+    #[test]
+    fn revision_zero_is_a_baseline_and_cancelled_routes_do_not_apply() {
+        let (_dir, path, ledger, config) = setup();
+        assert!(apply_export(&path, &ledger, &config, export(0)).unwrap());
+        assert!(load_ledger(&ledger).unwrap().targets.contains_key("GH42-7"));
+        assert_eq!(cursor(&path, &ledger, &config, 42).unwrap(), Some(Some(0)));
+        let before = std::fs::read(&ledger).unwrap();
+        let mut document = read_document(&path).unwrap();
+        document.routes.remove(&ledger);
+        save(&path, &document).unwrap();
+        assert!(!apply_export(&path, &ledger, &config, export(2)).unwrap());
+        assert_eq!(std::fs::read(&ledger).unwrap(), before);
+    }
+
+    async fn request(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+        let mut bytes = Vec::new();
+        loop {
+            let mut chunk = [0; 4096];
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "request closed before headers");
+            bytes.extend_from_slice(&chunk[..n]);
+            assert!(bytes.len() < 2 * 1024 * 1024);
+            if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                let header = String::from_utf8(bytes[..end].to_vec()).unwrap();
+                let size: usize = header
+                    .lines()
+                    .find_map(|line| {
+                        line.split_once(':')
+                            .filter(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+                            .map(|(_, value)| value.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                while bytes.len() < end + 4 + size {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&chunk[..n]);
+                }
+                return (header, bytes[end + 4..end + 4 + size].to_vec());
+            }
+        }
+    }
+
+    async fn response(stream: &mut tokio::net::TcpStream, body: &str) {
+        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn held_source_does_not_block_clock_delivery_and_shutdown_cancels_wait() {
+        let (dir, path, ledger, mut config) = setup();
+        let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let receiver = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "fake-local-token").unwrap();
+        let hook = dir.path().join("webhook");
+        std::fs::write(
+            &hook,
+            format!("http://{}/hook", receiver.local_addr().unwrap()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&token, &hook] {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+        config.mirror.as_mut().unwrap().url = format!("http://{}", source.local_addr().unwrap());
+        config.check_ins.insert("T1".into(), 1);
+        let mut document = read_document(&path).unwrap();
+        let watch = document.routes.get_mut(&ledger).unwrap();
+        watch.config = config.clone();
+        watch.observation.config_hash = hash(&config);
+        save(&path, &document).unwrap();
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let source_task = tokio::spawn(async move {
+            let (mut stream, _) = source.accept().await.unwrap();
+            let (header, _) = request(&mut stream).await;
+            assert!(header.starts_with("GET /v1/repos/42/issues HTTP/"));
+            assert!(!header.contains("wait_after"));
+            assert!(
+                header
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer fake-local-token")
+            );
+            response(&mut stream, r#"{"repo_id":42,"revision":0,"issues":[]}"#).await;
+            drop(stream);
+            let (mut stream, _) = source.accept().await.unwrap();
+            let (header, _) = request(&mut stream).await;
+            assert!(header.starts_with("GET /v1/repos/42/issues?wait_after=0 HTTP/"));
+            held_tx.send(()).unwrap();
+            // No response: this is the provider's held 60s long-poll.
+            let mut byte = [0];
+            let result = stream.read(&mut byte).await;
+            closed_tx.send(result.is_ok_and(|n| n == 0)).unwrap();
+        });
+        let receiver_task = tokio::spawn(async move {
+            let (mut stream, _) = receiver.accept().await.unwrap();
+            let (_, body) = request(&mut stream).await;
+            let event: Event = serde_json::from_slice(&body).unwrap();
+            response(&mut stream, "{}").await;
+            event
+        });
+        let changed = Arc::new(Notify::new());
+        let mut workers = Workers::new(path.clone(), changed);
+        workers.refresh().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), held_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        // Use the real observer/delivery path while the async source waits.
+        let first_path = path.clone();
+        tokio::task::spawn_blocking(move || tick_path(&first_path, 100, Local::now().date_naive()))
+            .await
+            .unwrap()
+            .unwrap();
+        let second_path = path.clone();
+        tokio::task::spawn_blocking(move || {
+            tick_path(&second_path, 102, Local::now().date_naive())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), receiver_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.reasons.len(), 1);
+        assert_eq!(event.reasons[0].kind, "target_check_in");
+        assert_eq!(
+            read_document(&path).unwrap().routes[&ledger]
+                .observation
+                .delivered,
+            1
+        );
+        drop(workers);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), closed_rx)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        source_task.await.unwrap();
+    }
+}

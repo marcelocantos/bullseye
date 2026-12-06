@@ -107,6 +107,49 @@ have a five-second timeout. Status/errors do not expose bearer credentials.
 
 ## Optional issuepipe mirror
 
+### Local revision stream (under development, 🎯T222.1)
+
+The approved successor uses issuepipe's laptop daemon, backed by durable
+Firestore ingestion. Keep the CV writer and pilot disabled until issuepipe
+confirms that daemon and its cloud ingest are verified. The route's `mirror`
+will use its published loopback base URL, `token_file` pointing at the private
+local bearer file (normally ~/.config/issuepipe/local-token), and
+`long_poll: true`. It does not use GitHub user authorization or `/v1/repos`.
+The nominated repo IDs remain an explicit local opt-in; the source rejects
+unauthorized IDs itself.
+
+The verified issuepipe v0.4.0 endpoint uses this mirror block (the Bullseye
+consumer adaptation is still unreleased):
+
+```yaml
+mirror:
+  url: http://127.0.0.1:18761
+  token_file: /Users/marcelo/.config/issuepipe/local-token
+  repo_ids: [1162403821]
+  long_poll: true
+```
+
+Each repo first receives a complete export, including revision-zero baseline
+rows. Thereafter it requests `/v1/repos/{id}/issues?wait_after=<revision>`.
+The provider returns the normal complete export after a newer revision or a
+60-second timeout. An unchanged snapshot causes no ledger write or PO wake
+when the ledger still matches it; it also restores source evidence removed or
+reverted by an external checkout, without waiting for another upstream edit.
+Per-repo cursors persist outside the ledger only after evidence is saved.
+A crash in between replays the snapshot safely through the per-issue revision
+checks; a regressed source counter is an error, rather than silent rewind.
+
+Long-polls run as independent cancellable async tasks, with a 70-second total
+timeout, five-second connection timeout, no redirects and no system proxy.
+They never hold the routing lock or occupy the clock observer. New evidence
+notifies that observer immediately, while its normal clock scan continues.
+Disabling/replacing a route or stopping the daemon cancels held requests;
+already-started ledger persistence can complete. Errors retry at most once a
+second and appear per repo in `mirror_errors`; `mirror_revisions` exposes the
+durable cursors. The daemon supports at most 64 nominated mirror repos total.
+
+### Legacy periodic export (v0.64.0)
+
 Bullseye can be the **sole** writer of a ledger's issue mirrors. Add:
 
 ```yaml
@@ -154,3 +197,14 @@ a free loopback port with isolated data, checks external-change and clock-only
 receipts, receiver replay deduplication, restart and irrelevant-edit silence,
 then stops the daemon and removes its scratch data. It refuses the shared
 daemon port. A missing receiver is an error, never a skipped green test.
+
+`make test-owner-attention-source` adds the real local source journey. Supply
+the same T3 inputs plus `BULLSEYE_ATTENTION_TEST_MIRROR_CONFIG`, the path to a
+JSON mirror block for one explicitly authorized test repo. It seeds a real
+snapshot, prints a unique `WAITING_FOR_ISSUE` title marker, then stops its
+isolated consumer and prints `WAITING_FOR_COMMENT_WHILE_CONSUMER_OFFLINE`.
+The authorized operator creates that controlled issue and comment. The test
+checks source-driven T3 receipts, durable cursor catch-up, same-target comment
+evidence, unchanged/restart silence and a clock receipt while a real source
+request is held. It requires graceful shutdown and never writes the real
+project ledger. Keep the controlled issue open until its clock check finishes.
