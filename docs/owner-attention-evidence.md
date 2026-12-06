@@ -103,3 +103,28 @@ the isolated T3 receiver wrote receipts from three real agent turns.
 The actual CV ledger and PO route remain disabled until the verified consumer
 is installed and the nominated PO is idle; their activation evidence follows
 that separate production step.
+
+## PO disposition silence (held v0.65.0)
+
+CV's PO requires one disposition per report and zero self-wakes. Job 128's
+regression tests passed: an identical operation leaves both bytes and inode
+unchanged, an updated decision replaces one record, invalid metadata remains
+observable, and source comments preserve PO records while changing semantic
+evidence. An unseen external context edit still queues attention after a
+disposition because the operation never advances the observer baseline.
+
+The real daemon/T3 journey passed as cv job 129, using the isolated receiver's
+actual agent receipts:
+
+- Initial external intent change:
+  `bullseye-e8f8e8d74073f20e6d01c8889a9376f6ceb1dd3f880702b51962b68a2c551002`.
+- A disposition, identical retry, daemon restart, formatting/bookkeeping edit
+  and replay produced no extra receipt. The retry changed neither bytes nor inode.
+- Subsequent external evidence still woke the owner:
+  `bullseye-240fc5cd408e8af5698737dc4a9a9657a92fb83ebe29a1f4448940c62bffe03b`.
+- A four-second opt-in clock-only check-in still woke it:
+  `bullseye-241cbbd60464502417edb497c33cea0e5142d3ad6ab1af40b3afc5352c5426eb`.
+
+The operation and usage contract were sent to CV before enabling its route.
+v0.65.0 remained unpublished throughout this local verification; the earlier
+packages must be rebuilt with the disposition implementation before release.

@@ -20,7 +20,9 @@ Agents plan; bullseye records, unblocks, and hardens claims.
 
 The extended `bullseye_attention` / `bullseye attention` integration configures
 ledger-scoped product-owner reports without mutating ledger intent. Its
-`status`, `configure` and `disable` operations share one entry point. See
+`status`, `configure`, `disable` and `disposition` operations share one entry point.
+`disposition` upserts correlated PO bookkeeping on a target without a self-wake;
+other intent and source evidence remain observable. See
 [owner attention](owner-attention.md) for the route and event contract.
 
 | Tool | Role |

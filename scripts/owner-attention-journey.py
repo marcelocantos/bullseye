@@ -184,6 +184,22 @@ def main():
             start()
             assert_quiet()
             stop()
+            disposition = root / "disposition.json"
+            disposition.write_text(json.dumps({"target": "T1", "report_id": "external-report-1", "decision": "accepted", "reason": "Verified by the nominated owner", "wake_id": first["event_id"]}))
+            assert cli("--op", "disposition", "--config-file", str(disposition))["changed"]
+            saved = ledger.read_bytes()
+            inode = ledger.stat().st_ino
+            assert not cli("--op", "disposition", "--config-file", str(disposition))["changed"]
+            assert ledger.read_bytes() == saved and ledger.stat().st_ino == inode
+            start()
+            assert_quiet()  # A disposition and retry, including restart, do not wake.
+            stop()
+            ledger.write_text(ledger.read_text().replace("Externally changed intent", "New external evidence after disposition"))
+            start()
+            wait_for(lambda: cli()["delivered"] == 2, "disposition hid subsequent external evidence")
+            stop()
+            followup = wait_for(lambda: received() if len(received()) == 2 else None, "receiver did not acknowledge subsequent evidence")[1]
+            assert any(r["kind"] == "ledger_changed" and r["target"] == "T1" for r in followup["reasons"])
             # A new configuration epoch baselines the ledger; only the clock
             # can cause the next event. No edit is made after this configure.
             owner["check_ins"] = {"T1": 4}
@@ -191,11 +207,11 @@ def main():
             start()
             wait_for(lambda: cli()["delivered"] == 1, "clock-only check-in was not delivered")
             stop()
-            second = wait_for(lambda: received() if len(received()) == 2 else None, "real T3 receiver did not acknowledge clock event")[1]
+            second = wait_for(lambda: received() if len(received()) == 3 else None, "real T3 receiver did not acknowledge clock event")[2]
             assert first["event_id"] != second["event_id"]
             assert [r["kind"] for r in second["reasons"]] == ["target_check_in"]
             cli("--op", "disable")
-            print(json.dumps({"result": "passed", "external_event": first["event_id"], "clock_event": second["event_id"], "receiver_thread": thread, "checks": ["external change", "clock-only wake", "restart", "irrelevant edit", "receiver replay dedup"]}))
+            print(json.dumps({"result": "passed", "external_event": first["event_id"], "followup_event": followup["event_id"], "clock_event": second["event_id"], "receiver_thread": thread, "checks": ["external change", "clock-only wake", "restart", "irrelevant edit", "receiver replay dedup", "disposition and retry silence", "subsequent external evidence"]}))
         finally:
             stop()
             log.close()

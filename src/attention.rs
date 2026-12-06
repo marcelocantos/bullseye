@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{config, schema::TargetsFile, store};
 
+mod disposition;
 #[cfg(feature = "github-issues")]
 mod source;
 
@@ -268,7 +269,9 @@ fn semantic(file: &TargetsFile) -> BTreeMap<String, Value> {
             let object = value.as_object_mut().expect("target object");
             object.insert(
                 "context".into(),
-                Value::String(crate::github_issues::semantic_context(&target.context)),
+                Value::String(crate::github_issues::semantic_context(
+                    &disposition::semantic_context(&target.context),
+                )),
             );
             for field in ["actual_cost", "attestation", "achieved", "discovered"] {
                 object.remove(field);
@@ -658,6 +661,17 @@ pub fn request(cwd: &str, op: &str, input: Option<&str>) -> Result<String, Strin
         .canonicalize()
         .map_err(|e| e.to_string())?;
     let path = location();
+    if op == "disposition" {
+        let _lock = lock(&path)?;
+        let document = read_document(&path)?;
+        let owner = &document
+            .routes
+            .get(&ledger)
+            .ok_or("no nominated PO for this ledger")?
+            .config
+            .owner_thread;
+        return disposition::request(&ledger, owner, input);
+    }
     if op == "status" {
         let document = read_document(&path)?;
         let value = document.routes.get(&ledger).map(|watch| json!({"ledger":ledger,"config":watch.config,"delivered":watch.observation.delivered,"pending":watch.observation.pending,"queued_reasons":watch.observation.queued.len(),"last_error":watch.observation.last_error,"mirror_error":watch.observation.mirror_error,"mirror_revisions":watch.observation.mirror_revisions,"mirror_errors":watch.observation.mirror_errors}));
@@ -709,7 +723,7 @@ pub fn request(cwd: &str, op: &str, input: Option<&str>) -> Result<String, Strin
         "disable" => {
             document.routes.remove(&ledger);
         }
-        _ => return Err("attention op must be status, configure or disable".into()),
+        _ => return Err("attention op must be status, configure, disable or disposition".into()),
     }
     save(&path, &document)?;
     Ok(
@@ -770,10 +784,10 @@ mod tests {
             serde_json::to_vec(&bounded).unwrap().len() < MAX_REASON_BYTES + MAX_EVENT_REASONS + 2
         );
     }
-    fn file() -> TargetsFile {
+    pub(super) fn file() -> TargetsFile {
         serde_yaml_ng::from_str(include_str!("../tests/fixtures/bullseye.yaml")).unwrap()
     }
-    fn watch(file: &TargetsFile) -> Watch {
+    pub(super) fn watch(file: &TargetsFile) -> Watch {
         Watch {
             config: OwnerConfig {
                 owner_thread: "isolated-po".into(),
