@@ -83,5 +83,23 @@ clock event `bullseye-d2acdd7723e7039e33d929307311f1b665f698230d12c0cc3b89b58aa1
 
 Issuepipe v0.4.0 subsequently confirmed its local endpoint at port 18761,
 private local-token authentication, direct empty-repo long-polling and durable
-SQLite revisions. The real-source journey is being verified separately before
-release or CV production activation; HTTP acceptance alone is not its oracle.
+SQLite revisions. The real-source journey then passed as cv job 101 before
+release or CV production activation. HTTP acceptance alone was not its oracle:
+the isolated T3 receiver wrote receipts from three real agent turns.
+
+- [CV issue #10](https://github.com/marcelocantos/cv/issues/10), node
+  `I_kwDORUjf7c8AAAABlqnW-A`, created the one target `GH1162403821-10`.
+  Receipt: `bullseye-1d456c33a52efb84b8ebeb4f6cb80ad2c228c1c12fb5b311b21241aa8c9ab21b`.
+- The consumer stopped with durable cursor 1. The single
+  [offline comment](https://github.com/marcelocantos/cv/issues/10#issuecomment-7452165586),
+  node `IC_kwDORUjf7c8AAAABvC8F0g`, arrived through cloud ingest while it was
+  stopped. Restart caught revision 2 and attached its evidence to the same target.
+  Receipt: `bullseye-87175e39f917de1f7ea5aad6b8886b13b4ed47f386bc61a25994961cf90bc111`.
+- A clock-only check-in delivered while the real source long-poll was held.
+  Receipt: `bullseye-95beb783fabb267d6bdf998d2111aa8f0cefc3b8381f3ea901796045484e632d`.
+- Restart, an unchanged export and a formatting/last_evaluated edit produced no
+  extra receipt. Shutdown completed successfully with the source request held.
+
+The actual CV ledger and PO route remain disabled until the verified consumer
+is installed and the nominated PO is idle; their activation evidence follows
+that separate production step.

@@ -103,23 +103,22 @@ can redeliver the same ID. The receiving PO can also recognize that ID.
 Temporary/offline T3 failures remain in the local outbox until T3 accepts them;
 then T3 owns its durable thread queue. Remote URLs require HTTPS, local test
 receivers may use loopback HTTP. Redirects are not followed and network calls
-have a five-second timeout. Status/errors do not expose bearer credentials.
+have a five-second webhook-delivery timeout. Status/errors do not expose bearer credentials.
 
 ## Optional issuepipe mirror
 
-### Local revision stream (under development, 🎯T222.1)
+### Local revision stream (v0.65.0+, 🎯T222.1)
 
-The approved successor uses issuepipe's laptop daemon, backed by durable
-Firestore ingestion. Keep the CV writer and pilot disabled until issuepipe
-confirms that daemon and its cloud ingest are verified. The route's `mirror`
+The local source uses issuepipe's laptop daemon, backed by durable
+Firestore ingestion. Enable a project only after its source daemon and cloud
+ingest are verified. The route's `mirror`
 will use its published loopback base URL, `token_file` pointing at the private
 local bearer file (normally ~/.config/issuepipe/local-token), and
 `long_poll: true`. It does not use GitHub user authorization or `/v1/repos`.
 The nominated repo IDs remain an explicit local opt-in; the source rejects
 unauthorized IDs itself.
 
-The verified issuepipe v0.4.0 endpoint uses this mirror block (the Bullseye
-consumer adaptation is still unreleased):
+The verified issuepipe v0.4.0 endpoint uses this mirror block:
 
 ```yaml
 mirror:
