@@ -1,5 +1,9 @@
 # Owner-attention evidence (🎯T222)
 
+Current deployment: **v0.65.0**, tree `07e07ad3343e`, pinned listener PID
+53386 at `http://127.0.0.1:18743/mcp`. The real CV route is enabled; production
+pilot evidence follows the local verification history below.
+
 ## Isolated live T3 journey — 2026-12-06
 
 `make test-owner-attention` passed as detached cv jobs 66 and 70. The latter
@@ -36,15 +40,15 @@ The live CV pilot is recorded below once deployment and real-ledger receipts
 have been verified. The stable ledger and bound PO destination were confirmed
 by CV's owner before any writer was enabled.
 
-## v0.64.0 release and deployment
+## v0.64.0 historical release and deployment
 
 Release tree `cb0fa15fbb05` passed `make gate` as cv job 73, including its
 clean-tree attestation. Packages passed as job 75 for darwin-arm64,
 linux-amd64 and linux-arm64. The native archive was checked for version,
 identifier `com.marcelocantos.bullseye` and Canticode team `N29CRQ669R`.
 
-Publish/install/activation job 83 passed. The CLI and pinned listener report
-`bullseye 0.64.0 (cb0fa15fbb05)`. Listener PID 18518 serves port 18743. An
+Publish/install/activation job 83 passed. The CLI and pinned listener reported
+`bullseye 0.64.0 (cb0fa15fbb05)`. Listener PID 18518 then served port 18743. An
 independent Streamable HTTP client initialized `/mcp`, saw server version
 0.64.0, listed `bullseye_attention`, and called its status operation. The
 `/plugins/t3` probe returned the expected plugin and all four scopes. The
@@ -57,12 +61,12 @@ identities; a second identical poll reported created=0, updated=0, unchanged=4.
 An additional isolated daemon verified today's inclusive due/postponement
 boundary and that a due target with a future date gate/predicate stayed blocked.
 
-## CV pilot hold and new source design
+## Historical CV pilot hold and new source design
 
-No CV route or production writer was enabled. Before activation, Marcelo
+No CV route or production writer had been enabled. Before activation, Marcelo
 changed issuepipe's approved design to Cloud Function/Firestore durable ingest
-and a laptop realtime daemon. The pilot remains on hold until that provider
-is verified. 🎯T222.1 tracks Bullseye's local-token, revision-long-poll consumer
+and a laptop realtime daemon. The pilot was held until that provider
+was verified. 🎯T222.1 tracks Bullseye's local-token, revision-long-poll consumer
 adaptation. The original Fly/GitHub-token route was only prepared privately;
 it was never registered with the daemon.
 
@@ -100,9 +104,8 @@ the isolated T3 receiver wrote receipts from three real agent turns.
 - Restart, an unchanged export and a formatting/last_evaluated edit produced no
   extra receipt. Shutdown completed successfully with the source request held.
 
-The actual CV ledger and PO route remain disabled until the verified consumer
-is installed and the nominated PO is idle; their activation evidence follows
-that separate production step.
+At this local-verification stage, the actual CV ledger and PO route were still
+disabled pending install and an idle PO. Their activation evidence follows below.
 
 ## PO disposition silence (held v0.65.0)
 
@@ -138,3 +141,86 @@ job 142 with the same silence/replay/restart and later-evidence checks:
 - External: `bullseye-3922c37644bfc67a60d2e1daf92408e9f99ec5981a49b87f51bd9804865d316b`.
 - Follow-up: `bullseye-c27d2a3597241af5f9d978b444ce28d651a25a9064433173569152115d7d6313`.
 - Clock: `bullseye-ef204e78a594ac37b1a8295958de39156441544fc0e9da010a553766e8c3e230`.
+
+## v0.65.0 release and production activation
+
+The final guarded source `07e07ad3343e` passed `make gate` as job 143, attesting
+clean tree `ce547efdf56b`. Job 148 rebuilt all three packages, and the extracted
+native archive reported that exact version/provenance with Canticode's expected
+designated requirement. Publish/install/activation job 150 passed, including
+the three checks against a separately downloaded published artifact.
+
+The CLI and actual pinned listener report `bullseye 0.65.0 (07e07ad3343e)`.
+PID 53386 owns port 18743. An independent MCP client initialized that listener,
+checked server version 0.65.0, found the disposition operation in the attention
+tool contract, and called status. The T3 probe passed with all four scopes.
+
+CV confirmed its stable in-repo ledger and v0.15 readiness. Its PO was idle
+immediately before `bullseye_attention op=configure` enabled the route. The
+bound scheduled task then started a real PO turn before any coordination
+message was sent:
+
+- Initial target `GH1162403821-10`:
+  `bullseye-e365994ff8133983dbfc300d195b4c9df97f3c17fadc429a14f35f4bcdbb23bb`.
+- The real ledger retained its issue node and single offline comment. CV
+  recorded one `healthy-control` disposition using the new MCP operation.
+- The source is only local issuepipe at port 18761, private token-file auth,
+  explicit repo 1162403821 and long-polling. Cursor reached revision 4 with no
+  pending delivery, queued reasons or errors. No configured consumer uses Fly.
+
+## Fresh CV support pilot
+
+CV's PO owns acceptance and coordinated a fresh controlled
+[issue #11](https://github.com/marcelocantos/cv/issues/11), node
+`I_kwDORUjf7c8AAAABlrbsRQ`, and its
+[single follow-up comment](https://github.com/marcelocantos/cv/issues/11#issuecomment-7453270717),
+node `IC_kwDORUjf7c8AAAABvD_ivQ`. Issuepipe checked the PO was idle immediately
+before each post. Both reached the same target, `GH1162403821-11`:
+
+- Issue wake: `bullseye-f06d673c7c228a03857b55614fbe17b241d25df1256fa5f0991a807b706228fb`.
+- Comment wake: `bullseye-3932ec548d9800e078939d9c70f00698239d3cb068534ce0447a9d901654d55e`.
+
+CV upserted the same disposition by issue node ID after receiving the comment.
+The target retained exactly one report record. Direct inspection of the
+persisted observation showed the comment in the canonical source snapshot and
+no disposition metadata. More than a minute after the updated disposition,
+delivered remained 3, queued/pending were empty and cursor remained 6 with no
+errors. The acknowledged outbox does not retain a historical diff journal;
+causal verification uses the semantic snapshot/source comparison, upstream
+revision evidence and the separately verified metadata-exclusion path.
+
+The external-agent report was filed once through `cv_support` and its documented
+Bullseye call, from loadmon through Master. Its returned `ids:` line identified
+CV target `T13`, tagged `report` and `from:loadmon`. It woke the idle PO with
+`bullseye-a1fff22385c6ebd769e0c03045230ed1c7e62ba633653c7bebfa5eea71140a56`.
+CV recorded one `healthy-control` disposition because the report deliberately
+claimed no product defect. This older agent session used the tool's direct
+JSON-RPC path, consistent with the documented need to restart a session after
+registering a new MCP server.
+
+At 06:58:54 UTC, delivered remained 4, with no queued/pending event or source
+error after those PO dispositions. The observer injected-miss/healthy-control
+verdict was still pending its ten-minute grace period.
+
+The independent `cv-observe` LaunchAgent subsequently judged job 152 healthy
+and filed exactly the injected missed notice, job 153, as CV target `T14`.
+Its normal scheduled pass, rather than a manual observer invocation, emitted
+the report. Bullseye woke the PO with
+`bullseye-7044d394e30c66c142a6bcd30e75cc9d9e9bd2e3bd0f3753c804b714ccbc91c3`.
+The PO checked observer state and recorded one disposition under
+`observer:missed_delivery:T14`.
+
+CV's PO accepted all four pilot checks at 07:05:32 UTC. Eighty seconds after
+the last disposition, counters still showed exactly five real report events,
+no queued/pending delivery and no disposition-only wake. Those five events
+were the baseline import, fresh issue, its comment, external report and observer
+finding. Four canonical reports have one disposition apiece; the comment updated
+the issue's existing record. Meaningful intent writes (including CV achieving
+its own pilot targets) and later issue closures remain observable by design.
+
+CV committed its pilot ledger as `03ae577` and authorized issuepipe to close the
+controlled issues after acceptance. The original isolated receiver task was
+already deleted at the owner's request when cleanup checked for it; the CV
+production task and route remain enabled. CV declared stranded-work detection
+unit-tested rather than live-proven; the live observer slice here proves
+`missed_delivery` and its healthy control.
