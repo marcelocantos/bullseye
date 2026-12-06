@@ -17,10 +17,14 @@ use sha2::{Digest, Sha256};
 
 use crate::{config, schema::TargetsFile, store};
 
+#[cfg(feature = "github-issues")]
+mod source;
+
 const SCAN_SECONDS: u64 = 2;
 const NETWORK_SECONDS: u64 = 5;
 const MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ROUTES: usize = 64;
+const MAX_MIRROR_WORKERS: usize = 64;
 const MAX_EVENT_REASONS: usize = 200;
 // T3 accepts 1 MiB. Reserve ample space for the envelope and escape expansion.
 const MAX_REASON_BYTES: usize = 512 * 1024;
@@ -28,6 +32,9 @@ const RETRY_CAP_SECONDS: i64 = 300;
 const DOCUMENT_VERSION: u32 = 1;
 fn mirror_interval() -> i64 {
     60
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 fn due_window() -> i64 {
     3
@@ -44,6 +51,9 @@ pub struct Mirror {
     pub repo_ids: BTreeSet<i64>,
     #[serde(default = "mirror_interval")]
     pub interval_secs: i64,
+    /// Local issuepipe revision long-poll, independent of the clock observer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub long_poll: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -86,6 +96,12 @@ impl OwnerConfig {
                 return Err("mirror needs an absolute token_file, explicit repo_ids and interval_secs >= 15".into());
             }
             validate_url(&mirror.url)?;
+            if mirror.repo_ids.len() > MAX_MIRROR_WORKERS {
+                return Err("mirror repo limit is 64".into());
+            }
+            if mirror.long_poll && !mirror.url.starts_with("http://") {
+                return Err("long_poll requires a loopback HTTP export".into());
+            }
         }
         Ok(())
     }
@@ -158,6 +174,8 @@ struct Observation {
     delivered: u64,
     last_error: Option<String>,
     mirror_error: Option<String>,
+    mirror_revisions: BTreeMap<i64, u64>,
+    mirror_errors: BTreeMap<i64, String>,
     mirror_next: i64,
 }
 
@@ -470,18 +488,23 @@ fn deliver(_config: &OwnerConfig, _event: &Event) -> Result<(), String> {
 /// One real scan; the date/instant are injectable for fast calendar-edge tests.
 pub fn tick_at(now: i64, today: NaiveDate) -> Result<(), String> {
     let path = location();
+    tick_path(&path, now, today)
+}
+
+fn tick_path(path: &Path, now: i64, today: NaiveDate) -> Result<(), String> {
     if !path.exists() {
         return Ok(());
     }
     #[cfg(feature = "github-issues")]
     {
         let mirrors = {
-            let _lock = lock(&path)?;
-            let mut document = read_document(&path)?;
+            let _lock = lock(path)?;
+            let mut document = read_document(path)?;
             let mut mirrors = Vec::new();
             for (ledger, watch) in &mut document.routes {
                 if watch.config.validate().is_ok()
                     && let Some(mirror) = &watch.config.mirror
+                    && !mirror.long_poll
                     && now >= watch.observation.mirror_next
                 {
                     watch.observation.mirror_next = now.saturating_add(mirror.interval_secs);
@@ -489,14 +512,14 @@ pub fn tick_at(now: i64, today: NaiveDate) -> Result<(), String> {
                 }
             }
             if !mirrors.is_empty() {
-                save(&path, &document)?;
+                save(path, &document)?;
             }
             mirrors
         };
         for (ledger, config, mirror) in mirrors {
             // A previous network operation may have taken seconds, during
             // which the owner could have disabled/replaced another route.
-            if !read_document(&path)?
+            if !read_document(path)?
                 .routes
                 .get(&ledger)
                 .is_some_and(|watch| watch.config == config)
@@ -511,20 +534,20 @@ pub fn tick_at(now: i64, today: NaiveDate) -> Result<(), String> {
                 crate::github_issues::sync_once(&client, &mirror.repo_ids, &ledger, today)
                     .map(|_| ())
             });
-            let _lock = lock(&path)?;
-            let mut document = read_document(&path)?;
+            let _lock = lock(path)?;
+            let mut document = read_document(path)?;
             if let Some(watch) = document.routes.get_mut(&ledger)
                 && watch.config == config
             {
                 watch.observation.mirror_error = result
                     .err()
                     .map(|_| "issuepipe sync failed; will retry".into());
-                save(&path, &document)?;
+                save(path, &document)?;
             }
         }
     }
-    let scan_lock = lock(&path)?;
-    let mut document = read_document(&path)?;
+    let scan_lock = lock(path)?;
+    let mut document = read_document(path)?;
     for (ledger, watch) in &mut document.routes {
         if let Err(error) = watch.config.validate() {
             watch.observation.last_error = Some(error);
@@ -582,10 +605,10 @@ pub fn tick_at(now: i64, today: NaiveDate) -> Result<(), String> {
             deliveries.push((ledger.clone(), watch.config.clone(), event.clone()));
         }
     }
-    save(&path, &document)?;
+    save(path, &document)?;
     drop(scan_lock);
     for (ledger, config, event) in deliveries {
-        if !read_document(&path)?
+        if !read_document(path)?
             .routes
             .get(&ledger)
             .is_some_and(|watch| {
@@ -600,8 +623,8 @@ pub fn tick_at(now: i64, today: NaiveDate) -> Result<(), String> {
             continue;
         }
         let result = deliver(&config, &event);
-        let _lock = lock(&path)?;
-        let mut document = read_document(&path)?;
+        let _lock = lock(path)?;
+        let mut document = read_document(path)?;
         if let Some(watch) = document.routes.get_mut(&ledger)
             && watch.config == config
             && watch
@@ -622,7 +645,7 @@ pub fn tick_at(now: i64, today: NaiveDate) -> Result<(), String> {
                     state.last_error = Some(error);
                 }
             }
-            save(&path, &document)?;
+            save(path, &document)?;
         }
     }
     Ok(())
@@ -637,7 +660,7 @@ pub fn request(cwd: &str, op: &str, input: Option<&str>) -> Result<String, Strin
     let path = location();
     if op == "status" {
         let document = read_document(&path)?;
-        let value = document.routes.get(&ledger).map(|watch| json!({"ledger":ledger,"config":watch.config,"delivered":watch.observation.delivered,"pending":watch.observation.pending,"queued_reasons":watch.observation.queued.len(),"last_error":watch.observation.last_error,"mirror_error":watch.observation.mirror_error}));
+        let value = document.routes.get(&ledger).map(|watch| json!({"ledger":ledger,"config":watch.config,"delivered":watch.observation.delivered,"pending":watch.observation.pending,"queued_reasons":watch.observation.queued.len(),"last_error":watch.observation.last_error,"mirror_error":watch.observation.mirror_error,"mirror_revisions":watch.observation.mirror_revisions,"mirror_errors":watch.observation.mirror_errors}));
         return serde_json::to_string_pretty(&value).map_err(|e| e.to_string());
     }
     let _lock = lock(&path)?;
@@ -648,6 +671,18 @@ pub fn request(cwd: &str, op: &str, input: Option<&str>) -> Result<String, Strin
                 serde_yaml_ng::from_str(input.ok_or("configure requires a YAML/JSON config")?)
                     .map_err(|e| e.to_string())?;
             config.validate()?;
+            let other_repos: usize = document
+                .routes
+                .iter()
+                .filter(|(path, _)| *path != &ledger)
+                .filter_map(|(_, w)| w.config.mirror.as_ref())
+                .map(|m| m.repo_ids.len())
+                .sum();
+            if other_repos + config.mirror.as_ref().map_or(0, |m| m.repo_ids.len())
+                > MAX_MIRROR_WORKERS
+            {
+                return Err("total mirror repo limit is 64".into());
+            }
             if document
                 .routes
                 .get(&ledger)
@@ -684,15 +719,25 @@ pub fn request(cwd: &str, op: &str, input: Option<&str>) -> Result<String, Strin
 }
 
 pub fn spawn() -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async {
+    let path = location();
+    tokio::spawn(async move {
+        let changed = std::sync::Arc::new(tokio::sync::Notify::new());
+        #[cfg(feature = "github-issues")]
+        let mut sources = source::Workers::new(path.clone(), changed.clone());
         let mut interval = tokio::time::interval(Duration::from_secs(SCAN_SECONDS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            interval.tick().await;
+            tokio::select! { _ = interval.tick() => {}, _ = changed.notified() => {} }
+            #[cfg(feature = "github-issues")]
+            if let Err(error) = sources.refresh().await {
+                eprintln!("attention source: {error}");
+            }
             let now = Local::now();
-            let result =
-                tokio::task::spawn_blocking(move || tick_at(now.timestamp(), now.date_naive()))
-                    .await;
+            let path = path.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                tick_path(&path, now.timestamp(), now.date_naive())
+            })
+            .await;
             if let Ok(Err(error)) = result {
                 eprintln!("attention: {error}");
             }

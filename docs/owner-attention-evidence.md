@@ -65,3 +65,23 @@ and a laptop realtime daemon. The pilot remains on hold until that provider
 is verified. 🎯T222.1 tracks Bullseye's local-token, revision-long-poll consumer
 adaptation. The original Fly/GitHub-token route was only prepared privately;
 it was never registered with the daemon.
+
+## Local long-poll adaptation
+
+The local implementation passed `make gate-checks` as resumed cv job 95,
+including isolated tests and every declared check. Tests cover revision-zero
+initialization, write-before-cursor crash replay, failed writes retaining the
+cursor, equal-revision checkout reconciliation, old configuration fingerprint
+compatibility, clock delivery while a source request is held, and prompt
+cancellation of that request. Read-only review confirmed the cursor/checkout
+and executor-blocking fixes.
+
+The normal real-T3 journey passed again as job 96 after introducing the async
+worker manager: external event
+`bullseye-765fdf192c51dae6d0b50cdf5c850cc9732ab44a9f2ccdaa9e36d4d1437d5d97`,
+clock event `bullseye-d2acdd7723e7039e33d929307311f1b665f698230d12c0cc3b89b58aa1b9161c`.
+
+Issuepipe v0.4.0 subsequently confirmed its local endpoint at port 18761,
+private local-token authentication, direct empty-repo long-polling and durable
+SQLite revisions. The real-source journey is being verified separately before
+release or CV production activation; HTTP acceptance alone is not its oracle.

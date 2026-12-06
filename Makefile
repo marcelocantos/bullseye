@@ -75,6 +75,9 @@ test:
 test-owner-attention: build
 	uv run --script scripts/owner-attention-journey.py
 
+test-owner-attention-source: build
+	uv run --script scripts/owner-attention-journey.py --source
+
 # TLC on the in-repo Convergence instance (faithful green + three mutants).
 # Wired into `bullseye` (the standing invariant), not into `gate` / `check`.
 tla:
@@ -126,4 +129,4 @@ clean:
 	cargo clean
 	rm -rf dist
 
-.PHONY: gate gate-checks hooks tla bullseye test test-owner-attention check fmt lint build release release-dist release-tap reachability clean
+.PHONY: gate gate-checks hooks tla bullseye test test-owner-attention test-owner-attention-source check fmt lint build release release-dist release-tap reachability clean
