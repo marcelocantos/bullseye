@@ -43,7 +43,10 @@ YAML/JSON route text in `config`. `status` is the default. Reapplying an identic
 configuration preserves observations and pending deliveries. Changing the
 configuration starts a new observation epoch, baselines current intent and
 cancels the old local outbox. Disabling removes the route and local outbox.
-Messages already accepted into T3's queue cannot be retracted.
+Messages already accepted into T3's queue cannot be retracted. An HTTP request
+already in flight can still complete after disable; unstarted queued work is
+rechecked before every network operation. An in-flight mirror fetch can finish
+its ledger update. Network calls do not hold the routing lock.
 
 Configuration and durable observations are stored together under the daemon's
 Bullseye data directory, in attention/routes.yaml (private directory, atomic

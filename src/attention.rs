@@ -494,6 +494,15 @@ pub fn tick_at(now: i64, today: NaiveDate) -> Result<(), String> {
             mirrors
         };
         for (ledger, config, mirror) in mirrors {
+            // A previous network operation may have taken seconds, during
+            // which the owner could have disabled/replaced another route.
+            if !read_document(&path)?
+                .routes
+                .get(&ledger)
+                .is_some_and(|watch| watch.config == config)
+            {
+                continue;
+            }
             let result = secure_text(&mirror.token_file).and_then(|token| {
                 let client = crate::github_issues::http::HttpMaster {
                     base_url: mirror.url.clone(),
@@ -576,6 +585,20 @@ pub fn tick_at(now: i64, today: NaiveDate) -> Result<(), String> {
     save(&path, &document)?;
     drop(scan_lock);
     for (ledger, config, event) in deliveries {
+        if !read_document(&path)?
+            .routes
+            .get(&ledger)
+            .is_some_and(|watch| {
+                watch.config == config
+                    && watch
+                        .observation
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.event_id == event.event_id)
+            })
+        {
+            continue;
+        }
         let result = deliver(&config, &event);
         let _lock = lock(&path)?;
         let mut document = read_document(&path)?;
