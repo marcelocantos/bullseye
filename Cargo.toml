@@ -14,10 +14,10 @@ categories = ["development-tools"]
 # Slim local clean builds: `cargo build --no-default-features` skips
 # compiling bundled libsqlite3-sys (~6s on cold debug). See 🎯T48 and
 # docs/build-perf-2026-04-11.md.
-default = ["sqlite"]
+default = ["sqlite", "github-issues"]
 sqlite = ["dep:rusqlite"]
 # Event-path consumer: poll issuepipe Master → targets (🎯T33/T35).
-# Default build stays free of the HTTP client dep.
+# HTTP delivery and the issuepipe consumer are included in default builds.
 github-issues = ["dep:ureq"]
 # Enabled by the self dev-dependency, never by a normal product build.
 test-isolation = []

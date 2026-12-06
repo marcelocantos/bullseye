@@ -71,6 +71,10 @@ bullseye: gate
 test:
 	uv run --script scripts/test-isolated.py
 
+# Live bound T3 test receiver; see docs/owner-attention.md for private inputs.
+test-owner-attention: build
+	uv run --script scripts/owner-attention-journey.py
+
 # TLC on the in-repo Convergence instance (faithful green + three mutants).
 # Wired into `bullseye` (the standing invariant), not into `gate` / `check`.
 tla:
@@ -122,4 +126,4 @@ clean:
 	cargo clean
 	rm -rf dist
 
-.PHONY: gate gate-checks hooks tla bullseye test check fmt lint build release release-dist release-tap reachability clean
+.PHONY: gate gate-checks hooks tla bullseye test test-owner-attention check fmt lint build release release-dist release-tap reachability clean

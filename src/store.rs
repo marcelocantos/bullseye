@@ -1338,7 +1338,7 @@ pub fn acquire_allocation_lock(yaml_path: &Path) -> Result<Option<std::fs::File>
     acquire_lock_file(common.join("bullseye-allocation.lock")).map(Some)
 }
 
-fn acquire_lock_file(lock_path: PathBuf) -> Result<std::fs::File, MutationError> {
+pub(crate) fn acquire_lock_file(lock_path: PathBuf) -> Result<std::fs::File, MutationError> {
     if let Some(parent) = lock_path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| MutationError::LockIo(format!("create {}: {e}", parent.display())))?;

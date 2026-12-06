@@ -142,6 +142,14 @@ pins. Dispatchers read structured JSON; Bullseye records the preferences.
 See [model preferences and migration](docs/model-preferences.md), including
 the schema-v7 adoption acknowledgement and `--models` CLI flag (v0.61.0+).
 
+## Product-owner attention (opt-in)
+
+Nominate a T3 product-owner thread to receive meaningful ledger changes and
+clock events, even with no panel or agent polling. Configure a private route
+with `bullseye attention --op configure --config-file owner.yaml --cwd DIR`.
+Due dates, elapsed postponements and opt-in check-ins remain distinct from
+eligibility. See [routing, delivery guarantees and issue comments](docs/owner-attention.md).
+
 ## T3 Code sidebar panel (opt-in)
 
 The daemon can also supply a live **Bullseye** section to the thread

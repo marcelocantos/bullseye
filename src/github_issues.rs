@@ -9,21 +9,20 @@
 //! (security ceiling on Master; preference subset here).
 //!
 //! Pure mapping and sync logic live in this module always. The HTTP
-//! Master client is behind `--features github-issues` so the default
-//! binary stays free of the event-path network dependency.
+//! Master client uses the `github-issues` feature, included in default builds.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
 use chrono::NaiveDate;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::github::IssueState;
 use crate::schema::{Status, Target, TargetsFile};
 use crate::store;
 
 /// One issue row as exported by issuepipe `GET /v1/repos/{id}/issues`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MasterIssue {
     pub issue_node_id: String,
     pub repo_id: i64,
@@ -38,6 +37,51 @@ pub struct MasterIssue {
     pub html_url: String,
     #[serde(default)]
     pub updated_at: String,
+    #[serde(default)]
+    pub rev: u64,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub comments: Vec<MasterComment>,
+}
+
+/// Evidence on the original issue target, including retained deletion identities.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct MasterComment {
+    pub comment_node_id: String,
+    pub comment_id: u64,
+    pub author_login: String,
+    pub body: String,
+    pub html_url: String,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub rev: u64,
+}
+
+const SOURCE_BEGIN: &str = "<!-- bullseye:issuepipe:v1 -->\n";
+const SOURCE_END: &str = "\n<!-- /bullseye:issuepipe -->";
+
+fn source(context: &str) -> Option<(MasterIssue, &str)> {
+    let (json, local) = context.strip_prefix(SOURCE_BEGIN)?.split_once(SOURCE_END)?;
+    Some((serde_json::from_str(json).ok()?, local))
+}
+
+/// Revision watermarks are consumer bookkeeping, not new owner decisions.
+pub(crate) fn semantic_context(context: &str) -> String {
+    if let Some((mut issue, local)) = source(context) {
+        issue.rev = 0;
+        issue.updated_at.clear();
+        for comment in &mut issue.comments {
+            comment.rev = 0;
+            comment.updated_at.clear();
+        }
+        format!("{}{local}", mirror_context(&issue))
+    } else {
+        context.into()
+    }
 }
 
 /// Target ID for multi-repo event path: `GH{repo_id}-{number}`.
@@ -91,36 +135,42 @@ fn stub_acceptance(url: &str) -> Vec<String> {
 }
 
 fn mirror_context(issue: &MasterIssue) -> String {
-    let url = if issue.html_url.is_empty() {
-        format!("issuepipe repo {}#{}", issue.repo_id, issue.number)
-    } else {
-        issue.html_url.clone()
-    };
-    if issue.body.trim().is_empty() {
-        format!("Mirrored from {url}")
-    } else {
-        format!("{}\n\nMirrored from {url}", issue.body.trim())
-    }
+    // JSON escapes embedded newlines, so report text cannot forge a boundary.
+    // The suffix belongs to the PO and survives subsequent mirror updates.
+    format!(
+        "{SOURCE_BEGIN}{}{SOURCE_END}",
+        serde_json::to_string_pretty(issue).expect("serializable issue")
+    )
 }
 
 /// Build or refresh a target from a Master issue row (idempotent upsert plan).
 pub fn target_from_issue(issue: &MasterIssue, today: NaiveDate) -> (String, Target) {
     let id = event_target_id(issue.repo_id, issue.number);
-    let status = match issue_state(&issue.state) {
-        IssueState::Open => Status::Identified,
-        IssueState::Closed => Status::Achieved,
+    let status = if issue.deleted {
+        Status::SetAside
+    } else {
+        match issue_state(&issue.state) {
+            IssueState::Open => Status::Identified,
+            IssueState::Closed => Status::Achieved,
+        }
     };
     let mut achieved = None;
     if status == Status::Achieved {
         achieved = Some(today);
     }
     let t = Target {
-        name: issue.title.clone(),
+        name: if issue.deleted {
+            format!("Deleted GitHub issue #{}", issue.number)
+        } else {
+            issue.title.clone()
+        },
         status,
         value: 0.0,
         cost: 0.0,
         actual_cost: None,
-        set_aside_reason: None,
+        set_aside_reason: issue
+            .deleted
+            .then(|| "Source issue was deleted or transferred out".into()),
         attestation: None,
         acceptance: stub_acceptance(&issue.html_url),
         checks: Vec::new(),
@@ -153,42 +203,124 @@ pub fn apply_issues(
     crate::github::reject_manual_adapter(file)?;
     let mut stats = ApplyStats::default();
     for issue in issues {
-        let (id, mut fresh) = target_from_issue(issue, today);
+        let mut issue = issue.clone();
+        if issue.deleted {
+            issue.title.clear();
+            issue.body.clear();
+        }
+        for comment in &mut issue.comments {
+            if comment.deleted {
+                comment.body.clear();
+            }
+        }
+        issue.comments.sort_by(|a, b| {
+            (&a.created_at, &a.comment_node_id).cmp(&(&b.created_at, &b.comment_node_id))
+        });
+        let (mut id, fresh) = target_from_issue(&issue, today);
+        // Node identity survives title/number changes and issue transfers.
+        if !issue.issue_node_id.is_empty()
+            && let Some((existing_id, _)) = file.targets.iter().find(|(_, target)| {
+                source(&target.context)
+                    .is_some_and(|(old, _)| old.issue_node_id == issue.issue_node_id)
+            })
+        {
+            id = existing_id.clone();
+        }
         match file.targets.get(&id) {
             None => {
                 file.targets.insert(id, fresh);
                 stats.created += 1;
             }
             Some(existing) => {
-                // Preserve local lifecycle progress (Converging) and
-                // set_aside; still refresh name/context/tags from Master.
-                if existing.status == Status::Converging {
-                    fresh.status = Status::Converging;
-                } else if existing.status == Status::SetAside {
-                    fresh.status = Status::SetAside;
-                    fresh.set_aside_reason = existing.set_aside_reason.clone();
-                    fresh.achieved = existing.achieved;
-                } else if existing.status == Status::Achieved
-                    && issue_state(&issue.state) == IssueState::Open
+                let previous = source(&existing.context);
+                if let Some((old, _)) = &previous {
+                    let stale = if old.repo_id == issue.repo_id {
+                        (old.rev > 0 && issue.rev <= old.rev)
+                            || (old.rev == 0
+                                && issue.rev == 0
+                                && !old.updated_at.is_empty()
+                                && !issue.updated_at.is_empty()
+                                && issue.updated_at < old.updated_at)
+                    } else {
+                        issue.deleted || issue.updated_at <= old.updated_at
+                    };
+                    if stale {
+                        stats.unchanged += 1;
+                        continue;
+                    }
+                    // A deleted comment never resurrects, even if a consumer
+                    // is fed a later malformed snapshot containing old text.
+                    for tombstone in old.comments.iter().filter(|c| c.deleted) {
+                        if let Some(comment) = issue
+                            .comments
+                            .iter_mut()
+                            .find(|c| c.comment_node_id == tombstone.comment_node_id)
+                        {
+                            *comment = tombstone.clone();
+                        } else {
+                            issue.comments.push(tombstone.clone());
+                        }
+                    }
+                }
+                let mut updated = existing.clone();
+                updated.name = fresh.name;
+                if !issue.deleted
+                    && previous
+                        .as_ref()
+                        .is_some_and(|(old, _)| !old.deleted && existing.name != old.title)
                 {
-                    // Remote reopen → identified.
-                    fresh.status = Status::Identified;
+                    updated.name = existing.name.clone();
+                }
+                updated.context = mirror_context(&issue);
+                if let Some((_, local)) = &previous {
+                    updated.context.push_str(local);
+                }
+                updated.tags = fresh.tags;
+                if let Some((old, _)) = &previous {
+                    let previous_labels = labels_from_json(&old.labels_json);
+                    for tag in existing
+                        .tags
+                        .iter()
+                        .filter(|tag| !previous_labels.contains(tag))
+                    {
+                        if !updated.tags.contains(tag) {
+                            updated.tags.push(tag.clone());
+                        }
+                    }
+                }
+                updated.origin = fresh.origin;
+                // Mirror only remote-owned fields. Acceptance, dependencies,
+                // model preferences, due dates and local progress survive.
+                let remote_reopened = previous
+                    .as_ref()
+                    .is_none_or(|(old, _)| old.state.eq_ignore_ascii_case("closed"));
+                if issue.deleted {
+                    updated.status = Status::SetAside;
+                    updated.set_aside_reason = fresh.set_aside_reason;
+                } else if (existing.status == Status::SetAside
+                    && previous.as_ref().is_some_and(|(old, _)| old.deleted)
+                    && existing.set_aside_reason.as_deref()
+                        == Some("Source issue was deleted or transferred out"))
+                    || (!matches!(existing.status, Status::Converging | Status::SetAside)
+                        && (existing.status != Status::Achieved
+                            || issue.state.eq_ignore_ascii_case("closed")
+                            || remote_reopened))
+                {
+                    updated.status = fresh.status;
+                    updated.achieved = fresh.achieved;
+                    if existing.status == Status::Achieved && updated.status == Status::Achieved {
+                        updated.achieved = existing.achieved.or(fresh.achieved);
+                    }
                 }
                 // 🎯T64: the mirror reconciles status, so it goes
                 // through the same hygiene as every other transition —
                 // no hand-clearing of the achieved date per branch.
-                fresh.clear_illegal_status_scoped_fields();
-                // discovered stays earliest
-                fresh.discovered = existing.discovered;
-                if existing.name == fresh.name
-                    && existing.context == fresh.context
-                    && existing.tags == fresh.tags
-                    && existing.status == fresh.status
-                {
+                updated.clear_illegal_status_scoped_fields();
+                if *existing == updated {
                     stats.unchanged += 1;
                     continue;
                 }
-                file.targets.insert(id, fresh);
+                file.targets.insert(id, updated);
                 stats.updated += 1;
             }
         }
@@ -334,10 +466,8 @@ pub mod http {
             let body = get_json(&url, &self.token)?;
             let v: serde_json::Value =
                 serde_json::from_str(&body).map_err(|e| format!("parse issues: {e}"))?;
-            if let Some(msg) = v.get("message").and_then(|m| m.as_str()) {
-                if body.contains("forbidden") {
-                    return Err(format!("403 forbidden: {msg}"));
-                }
+            if v.get("message").and_then(|m| m.as_str()).is_some() && body.contains("forbidden") {
+                return Err("403 forbidden".into());
             }
             let issues = v
                 .get("issues")
@@ -348,18 +478,30 @@ pub mod http {
     }
 
     fn get_json(url: &str, token: &str) -> Result<String, String> {
-        let resp = ureq::get(url)
+        use std::io::Read;
+        let agent = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(5))
+            .redirects(0)
+            .build();
+        let resp = agent
+            .get(url)
             .set("Authorization", &format!("Bearer {token}"))
             .set("Accept", "application/json")
             .call()
             .map_err(|e| match e {
-                ureq::Error::Status(code, resp) => {
-                    let body = resp.into_string().unwrap_or_default();
-                    format!("HTTP {code}: {body}")
-                }
-                other => other.to_string(),
+                ureq::Error::Status(code, _) => format!("HTTP {code}"),
+                _ => "issuepipe request failed".into(),
             })?;
-        resp.into_string().map_err(|e| e.to_string())
+        const MAX_EXPORT_BYTES: u64 = 16 * 1024 * 1024;
+        let mut body = String::new();
+        resp.into_reader()
+            .take(MAX_EXPORT_BYTES + 1)
+            .read_to_string(&mut body)
+            .map_err(|_| "cannot read issuepipe export")?;
+        if body.len() as u64 > MAX_EXPORT_BYTES {
+            return Err("issuepipe export exceeds 16 MiB".into());
+        }
+        Ok(body)
     }
 
     /// Parse shared config from CLI args + env.
@@ -427,13 +569,13 @@ pub mod http {
         if opt_in.is_empty() {
             return Err("opt-in set is empty — set --opt-in or BULLSEYE_ISSUEPIPE_OPT_IN".into());
         }
-        if interval_secs.is_none() {
-            if let Ok(s) = std::env::var("BULLSEYE_ISSUEPIPE_INTERVAL") {
-                interval_secs = Some(
-                    s.parse::<u64>()
-                        .map_err(|_| format!("bad BULLSEYE_ISSUEPIPE_INTERVAL: {s}"))?,
-                );
-            }
+        if interval_secs.is_none()
+            && let Ok(s) = std::env::var("BULLSEYE_ISSUEPIPE_INTERVAL")
+        {
+            interval_secs = Some(
+                s.parse::<u64>()
+                    .map_err(|_| format!("bad BULLSEYE_ISSUEPIPE_INTERVAL: {s}"))?,
+            );
         }
         Ok(PollConfig {
             master,
@@ -592,6 +734,7 @@ mod tests {
             labels_json: r#"["a"]"#.into(),
             html_url: "https://example/issues/3".into(),
             updated_at: "t".into(),
+            ..Default::default()
         };
         let mut file = TargetsFile {
             schema_version: Some(5),
@@ -613,6 +756,102 @@ mod tests {
         let s3 = apply_issues(&mut file, &[issue2], today).unwrap();
         assert_eq!(s3.updated, 1);
         assert_eq!(file.targets["GH10-3"].name, "Hello again");
+    }
+
+    #[test]
+    fn comments_revisions_tombstones_and_local_decisions_share_one_target() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let mut file: TargetsFile =
+            serde_yaml_ng::from_str("schema_version: 7\ntargets: {}\n").unwrap();
+        let mut issue = MasterIssue {
+            issue_node_id: "I_stable".into(),
+            repo_id: 42,
+            number: 7,
+            title: "Report".into(),
+            body: "Initial report".into(),
+            state: "open".into(),
+            ..Default::default()
+        };
+        apply_issues(&mut file, &[issue.clone()], today).unwrap();
+        let target = file.targets.get_mut("GH42-7").unwrap();
+        target.acceptance = vec!["Local criterion".into()];
+        target.depends_on = vec!["T1".into()];
+        target.due = Some(today);
+        target.status = Status::Achieved;
+        target.achieved = Some(today);
+        target.context.push_str("\n\nPO analysis survives.");
+        issue.rev = 1;
+        issue.comments.push(MasterComment {
+            comment_node_id: "C1".into(),
+            comment_id: 1,
+            body: "Evidence from reporter".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            apply_issues(&mut file, &[issue.clone()], today)
+                .unwrap()
+                .updated,
+            1
+        );
+        let target = &file.targets["GH42-7"];
+        assert_eq!(target.status, Status::Achieved); // comments do not reopen local achievement
+        assert_eq!(target.acceptance, ["Local criterion"]);
+        assert_eq!(target.depends_on, ["T1"]);
+        assert_eq!(target.due, Some(today));
+        assert!(target.context.ends_with("PO analysis survives."));
+        assert!(target.context.contains("Evidence from reporter"));
+        let mut stale = issue.clone();
+        stale.rev = 0;
+        stale.body = "Stale redelivery".into();
+        assert_eq!(
+            apply_issues(&mut file, &[stale], today).unwrap().unchanged,
+            1
+        );
+        issue.rev = 2;
+        issue.comments[0].deleted = true;
+        issue.comments[0].body = "Sensitive deleted text".into();
+        apply_issues(&mut file, &[issue.clone()], today).unwrap();
+        assert!(
+            !file.targets["GH42-7"]
+                .context
+                .contains("Sensitive deleted text")
+        );
+        assert!(
+            !file.targets["GH42-7"]
+                .context
+                .contains("Evidence from reporter")
+        );
+        issue.rev = 3;
+        issue.state = "closed".into();
+        apply_issues(&mut file, &[issue.clone()], today.succ_opt().unwrap()).unwrap();
+        assert_eq!(file.targets["GH42-7"].achieved, Some(today));
+        issue.rev = 4;
+        issue.number = 8; // same source node, same target
+        issue.deleted = true;
+        issue.title = "Sensitive deleted title".into();
+        apply_issues(&mut file, &[issue.clone()], today).unwrap();
+        assert_eq!(file.targets.len(), 1);
+        assert_eq!(file.targets["GH42-7"].status, Status::SetAside);
+        assert!(
+            !file.targets["GH42-7"]
+                .context
+                .contains("Sensitive deleted title")
+        );
+        assert!(!file.targets["GH42-7"].context.contains("Initial report"));
+        assert_eq!(
+            source(&file.targets["GH42-7"].context)
+                .unwrap()
+                .0
+                .issue_node_id,
+            "I_stable"
+        );
+        issue.rev = 5;
+        issue.deleted = false;
+        issue.state = "open".into();
+        issue.title = "Transferred back".into();
+        apply_issues(&mut file, &[issue], today).unwrap();
+        assert_eq!(file.targets.len(), 1);
+        assert_eq!(file.targets["GH42-7"].status, Status::Identified);
     }
 
     #[test]
@@ -682,6 +921,7 @@ mod tests {
                 labels_json: "[]".into(),
                 html_url: "https://example/1".into(),
                 updated_at: "t".into(),
+                ..Default::default()
             }],
         )])));
         // Master also has repo 99 authorized but not opted in.
@@ -697,6 +937,7 @@ mod tests {
                 labels_json: "[]".into(),
                 html_url: "".into(),
                 updated_at: "t".into(),
+                ..Default::default()
             }],
         );
 
@@ -735,6 +976,7 @@ mod tests {
                 labels_json: "[]".into(),
                 html_url: "".into(),
                 updated_at: "t2".into(),
+                ..Default::default()
             });
         let s3 = sync_once(&client, &opt, &yaml, today).unwrap();
         assert_eq!(s3.created, 1);
@@ -796,6 +1038,7 @@ mod tests {
                             labels_json: "[]".into(),
                             html_url: "https://example/42".into(),
                             updated_at: "t".into(),
+                            ..Default::default()
                         }],
                     );
                 }

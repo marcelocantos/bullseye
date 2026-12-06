@@ -182,6 +182,55 @@ async fn main() -> SdkResult<()> {
             }
             "open" => cli_exit(cli_open(&rest[1..])),
             "query" => cli_exit(cli_query(&rest[1..])),
+            "attention" => {
+                let args = &rest[1..];
+                if let Err(error) = reject_unknown_flags(
+                    args,
+                    &[
+                        ("--cwd", true),
+                        ("--op", true),
+                        ("--config-file", true),
+                        ("--help", false),
+                    ],
+                    "attention",
+                ) {
+                    eprintln!("{error}");
+                    process::exit(1);
+                }
+                if has_flag(args, "--help") {
+                    println!(
+                        "bullseye attention [--cwd DIR] [--op status|configure|disable] [--config-file FILE]\nConfigure a ledger-scoped PO webhook. The YAML file supplies owner_thread, webhook_file, optional due_soon_days, min_interval_secs, check_ins and mirror. See docs/owner-attention.md."
+                    );
+                    process::exit(0);
+                }
+                let mut i = 0;
+                while i < args.len() {
+                    let flag = args[i].split('=').next().unwrap();
+                    if !["--cwd", "--op", "--config-file"].contains(&flag) {
+                        eprintln!("attention: unexpected argument {}", args[i]);
+                        process::exit(1);
+                    }
+                    if flag_value(&args[i..], flag)
+                        .is_none_or(|value| value.is_empty() || value.starts_with("--"))
+                    {
+                        eprintln!("attention: {flag} requires a value");
+                        process::exit(1);
+                    }
+                    i += if args[i].contains('=') { 1 } else { 2 };
+                }
+                let config = flag_value(args, "--config-file")
+                    .map(std::fs::read_to_string)
+                    .transpose()
+                    .unwrap_or_else(|error| {
+                        eprintln!("attention: {error}");
+                        process::exit(1)
+                    });
+                cli_exit(bullseye::attention::request(
+                    &default_cwd(args),
+                    &flag_value(args, "--op").unwrap_or_else(|| "status".into()),
+                    config.as_deref(),
+                ));
+            }
             "commit" => cli_exit(cli_commit(&rest[1..])),
             "apply" => cli_exit(cli_apply(&rest[1..])),
             "restore" => cli_exit(cli_restore(&rest[1..])),
@@ -326,6 +375,9 @@ fn print_help() {
         "    bullseye --commit-mode serve   # or BULLSEYE_COMMIT=1 — process-wide commit mode"
     );
     println!("    bullseye open [--cwd DIR] [--location in_repo|external]");
+    println!(
+        "    bullseye attention [--cwd DIR] [--op status|configure|disable] [--config-file FILE]"
+    );
     println!("    bullseye query --view VIEW [--cwd DIR] [--id ID] [--filter F]");
     println!(
         "                               [--format json] [--model-class economy|standard|frontier]"
@@ -1328,10 +1380,6 @@ async fn serve_http(addr: &str, t3_plugin: bool) -> SdkResult<()> {
         process::exit(1);
     }
 
-    // 🎯T35 event-path consumer.
-    #[cfg(feature = "github-issues")]
-    bullseye::github_issues::http::maybe_spawn_background_from_env();
-
     eprintln!(
         "bullseye {} serving MCP on http://{host}:{port}/mcp",
         bullseye::version::VERSION
@@ -1362,7 +1410,18 @@ async fn serve_http(addr: &str, t3_plugin: bool) -> SdkResult<()> {
     } else {
         None
     };
-    let result = server.start().await;
+    let listener = server.server_handle();
+    let serving = server.start();
+    tokio::pin!(serving);
+    let attention_worker = tokio::select! {
+        result = &mut serving => return result,
+        _ = listener.listening() => bullseye::attention::spawn(),
+    };
+    // Background writers start only after this process owns the listener.
+    #[cfg(feature = "github-issues")]
+    bullseye::github_issues::http::maybe_spawn_background_from_env();
+    let result = serving.await;
+    attention_worker.abort();
     if let Some(advertisement) = advertisement {
         advertisement
             .lock()

@@ -168,8 +168,8 @@ Changes affecting the interaction surface, newest first:
     spawn). No silent no-op.
   - **T74.12:** `issues-poll` is intentionally **CLI/env-only**, not an MCP
     tool: its long-running consumer is compiled only with the optional
-    `github-issues` feature. The default build recognizes the verb but
-    exits non-zero with a rebuild hint. The enabled CLI accepts `--master`,
+    `github-issues` feature, included by default since v0.64.0. A build
+    without that feature exits with a rebuild hint. The enabled CLI accepts `--master`,
     `--token`, `--opt-in`, `--cwd`, and `--interval` (0 = one tick); the
     corresponding inputs can come from `BULLSEYE_ISSUEPIPE_URL`,
     `BULLSEYE_ISSUEPIPE_TOKEN` (fallback `GITHUB_TOKEN`),
