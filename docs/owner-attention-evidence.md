@@ -128,3 +128,13 @@ actual agent receipts:
 The operation and usage contract were sent to CV before enabling its route.
 v0.65.0 remained unpublished throughout this local verification; the earlier
 packages must be rebuilt with the disposition implementation before release.
+
+The final writer audit added the shared repository-state guard to dispositions
+and both source-consumer modes. Job 141 passed all 15 attention tests, including
+detached-checkout refusal, unchanged evidence/cursor and successful catch-up
+after returning to a named branch. The guarded real-T3 journey passed again as
+job 142 with the same silence/replay/restart and later-evidence checks:
+
+- External: `bullseye-3922c37644bfc67a60d2e1daf92408e9f99ec5981a49b87f51bd9804865d316b`.
+- Follow-up: `bullseye-c27d2a3597241af5f9d978b444ce28d651a25a9064433173569152115d7d6313`.
+- Clock: `bullseye-ef204e78a594ac37b1a8295958de39156441544fc0e9da010a553766e8c3e230`.

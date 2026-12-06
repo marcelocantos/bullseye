@@ -420,7 +420,7 @@ fn discover_path(cwd: &str) -> Result<std::path::PathBuf, CallToolError> {
 /// directory, used only in the error message — the structural check
 /// runs against the *repo containing* `targets_path`, not `cwd`,
 /// because `cwd` may sit deeper in the tree.
-fn ensure_mutation_allowed(targets_path: &Path, cwd: &str) -> Result<(), CallToolError> {
+pub(crate) fn ensure_mutation_allowed(targets_path: &Path, cwd: &str) -> Result<(), CallToolError> {
     let repo_root = targets_path.parent().unwrap_or(Path::new("."));
     repo_guard::check_mutation_allowed(repo_root)
         .map_err(|guard| tool_err(guard.message(Path::new(cwd))))?;

@@ -120,6 +120,10 @@ advances the observer's baseline. Unseen concurrent intent edits and new source
 comments therefore still wake the PO. Use it for the PO's report bookkeeping;
 ordinary intent edits remain observable regardless of their author. Route
 nomination is attribution, not an authentication boundary or release authority.
+Disposition and source-evidence writes use the normal repository mutation
+guard: a detached/submodule checkout or invalid commit-mode integration ref
+is refused. Source evidence and its cursor remain unchanged until a safe
+checkout is available, when the complete export can catch up.
 
 An overdue target generates one due event per due-date transition, rather than
 one per scan or overdue day. A changed due date or a genuine reactivation can
