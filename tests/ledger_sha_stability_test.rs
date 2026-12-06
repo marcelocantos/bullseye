@@ -44,6 +44,7 @@ fn git(repo: &Path, args: &[&str]) -> String {
 /// would be.
 fn bullseye(repo: &Path, args: &[&str]) -> String {
     let out = Command::new(BIN)
+        .env("BULLSEYE_GITHUB_AUTO_LINK", "0")
         // These are real product processes, so keep their state in the
         // fixture. Library tests are isolated by the test-isolation feature.
         .env("BULLSEYE_DATA_DIR", repo.join(".test-external-root"))

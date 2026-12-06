@@ -83,6 +83,7 @@ fn ledger_dir() -> tempfile::TempDir {
 
 fn run(dir: &std::path::Path, args: &[&str]) -> (i32, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_bullseye"))
+        .env("BULLSEYE_GITHUB_AUTO_LINK", "0")
         .arg("--no-config")
         .args(args)
         .arg("--cwd")
@@ -436,6 +437,7 @@ targets:
     .unwrap();
 
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_bullseye"))
+        .env("BULLSEYE_GITHUB_AUTO_LINK", "0")
         .arg("--no-config")
         .args(["run-checks", "--all", "--cwd"])
         .arg(tmp.path())
@@ -538,6 +540,7 @@ targets:
     // check reported a confident red.
     let elsewhere = tempfile::tempdir().unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_bullseye"))
+        .env("BULLSEYE_GITHUB_AUTO_LINK", "0")
         .arg("--no-config")
         .args(["run-checks", "--all", "--cwd"])
         .arg(repo.path())
@@ -590,6 +593,7 @@ targets:
 
     let elsewhere = tempfile::tempdir().unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_bullseye"))
+        .env("BULLSEYE_GITHUB_AUTO_LINK", "0")
         .arg("--no-config")
         .args(["run-checks", "--all", "--cwd"])
         .arg(repo.path())
@@ -632,6 +636,7 @@ targets:
     .unwrap();
 
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_bullseye"))
+        .env("BULLSEYE_GITHUB_AUTO_LINK", "0")
         .arg("--no-config")
         .args(["apply", "--file"])
         .arg(&frag)

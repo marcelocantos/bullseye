@@ -110,6 +110,7 @@ fn concurrent_cli_creates_in_two_worktrees_never_reuse_an_id() {
                 std::thread::spawn(move || {
                     barrier.wait();
                     Command::new(env!("CARGO_BIN_EXE_bullseye"))
+                        .env("BULLSEYE_GITHUB_AUTO_LINK", "0")
                         .env("BULLSEYE_DATA_DIR", &data)
                         .args([
                             "--no-config",

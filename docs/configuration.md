@@ -26,6 +26,9 @@ Precedence, lowest to highest: **built-in defaults < YAML file < environment
 | `commit_mode` | `false` | `BULLSEYE_COMMIT` | `--commit-mode` / `--no-commit-mode` |
 | `integration_ref` | `refs/heads/master` | `BULLSEYE_INTEGRATION_REF` | `--integration-ref REF` |
 | `cache_ttl_secs` | `300` | `BULLSEYE_CACHE_TTL_SECS` | `--cache-ttl-secs N` |
+| `github.auto_link` | `true` (unreleased) | `BULLSEYE_GITHUB_AUTO_LINK` | `--github-auto-link` / `--no-github-auto-link` |
+| `github.issuepipe_url` | `http://127.0.0.1:18761` | `BULLSEYE_ISSUEPIPE_LOCAL_URL` | `--issuepipe-url URL` |
+| `github.token_file` | `~/.config/issuepipe/local-token` | `BULLSEYE_ISSUEPIPE_LOCAL_TOKEN_FILE` | `--issuepipe-token-file PATH` |
 
 YAML booleans are `true`/`false`. Environment booleans additionally accept
 `1`/`0`, `yes`/`no`, and `on`/`off`, ignoring case and surrounding whitespace.
@@ -63,6 +66,8 @@ Relative file selections resolve from the working directory. Relative
 `data_dir` values inside YAML resolve from that file's directory; env/CLI
 data directories resolve from the working directory. `~` and `~/...` use
 `HOME`; shell `$VARIABLE` substitution inside YAML is not performed.
+The same path rules apply to `github.token_file`; its default honors an absolute
+`XDG_CONFIG_HOME`. See [automatic linking and per-ledger opt-out](github-auto-link.md).
 
 The location default only affects creating new ledgers; existing discovery
 is unchanged. T3's loopback restriction applies regardless of the source of

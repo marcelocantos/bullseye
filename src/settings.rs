@@ -15,6 +15,14 @@ pub const DEFAULT_ADDR: &str = "127.0.0.1:18743";
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct GithubSettings {
+    pub auto_link: Option<bool>,
+    pub issuepipe_url: Option<String>,
+    pub token_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FileSettings {
     pub addr: Option<String>,
     pub t3_plugin: Option<bool>,
@@ -23,6 +31,7 @@ pub struct FileSettings {
     pub commit_mode: Option<bool>,
     pub integration_ref: Option<String>,
     pub cache_ttl_secs: Option<u64>,
+    pub github: Option<GithubSettings>,
 }
 
 #[derive(Debug, Default)]
@@ -42,6 +51,7 @@ pub struct Settings {
     pub commit_mode: bool,
     pub integration_ref: String,
     pub cache_ttl_secs: u64,
+    pub github: crate::attention::link::Settings,
 }
 
 static PROCESS_SETTINGS: OnceLock<Settings> = OnceLock::new();
@@ -78,28 +88,47 @@ pub fn peel_args(
             .split_once('=')
             .map_or((args[i].as_str(), None), |(k, v)| (k, Some(v)));
         match flag {
-            "--no-config" | "--no-t3-plugin" | "--no-commit-mode" => {
+            "--no-config" | "--no-t3-plugin" | "--no-commit-mode" | "--no-github-auto-link" => {
                 if inline.is_some() {
                     return Err(format!("{flag} takes no value"));
                 }
                 match flag {
                     "--no-config" => overrides.no_config = true,
                     "--no-t3-plugin" => overrides.values.t3_plugin = Some(false),
+                    "--no-github-auto-link" => {
+                        overrides
+                            .values
+                            .github
+                            .get_or_insert_with(Default::default)
+                            .auto_link = Some(false)
+                    }
                     _ => overrides.values.commit_mode = Some(false),
                 }
             }
-            "--t3-plugin" | "--commit-mode" => {
+            "--t3-plugin" | "--commit-mode" | "--github-auto-link" => {
                 let value = inline
                     .map(|v| boolean(flag, v))
                     .transpose()?
                     .unwrap_or(true);
-                if flag == "--t3-plugin" {
+                if flag == "--github-auto-link" {
+                    overrides
+                        .values
+                        .github
+                        .get_or_insert_with(Default::default)
+                        .auto_link = Some(value);
+                } else if flag == "--t3-plugin" {
                     overrides.values.t3_plugin = Some(value);
                 } else {
                     overrides.values.commit_mode = Some(value);
                 }
             }
-            "--config" | "--addr" | "--data-dir" | "--default-location" | "--integration-ref"
+            "--config"
+            | "--addr"
+            | "--data-dir"
+            | "--default-location"
+            | "--integration-ref"
+            | "--issuepipe-url"
+            | "--issuepipe-token-file"
             | "--cache-ttl-secs" => {
                 let value = if let Some(value) = inline {
                     value
@@ -119,6 +148,20 @@ pub fn peel_args(
                     "--data-dir" => overrides.values.data_dir = Some(value.into()),
                     "--default-location" => overrides.values.default_location = Some(value.into()),
                     "--integration-ref" => overrides.values.integration_ref = Some(value.into()),
+                    "--issuepipe-url" => {
+                        overrides
+                            .values
+                            .github
+                            .get_or_insert_with(Default::default)
+                            .issuepipe_url = Some(value.into())
+                    }
+                    "--issuepipe-token-file" => {
+                        overrides
+                            .values
+                            .github
+                            .get_or_insert_with(Default::default)
+                            .token_file = Some(value.into())
+                    }
                     _ => {
                         overrides.values.cache_ttl_secs = Some(
                             value
@@ -261,6 +304,45 @@ pub fn resolve(
             .ok_or("HOME or an explicit data_dir is required")?
             .join(".local/share/bullseye")
     };
+    let cli_github = cli.github.unwrap_or_default();
+    let file_github = file.github.unwrap_or_default();
+    let auto_link = if let Some(value) = cli_github.auto_link {
+        value
+    } else if let Some(value) = env("BULLSEYE_GITHUB_AUTO_LINK") {
+        boolean("BULLSEYE_GITHUB_AUTO_LINK", &value)?
+    } else {
+        file_github.auto_link.unwrap_or(true)
+    };
+    let issuepipe_url = choose(
+        cli_github.issuepipe_url,
+        "BULLSEYE_ISSUEPIPE_LOCAL_URL",
+        file_github.issuepipe_url,
+    )
+    .unwrap_or_else(|| "http://127.0.0.1:18761".into());
+    let token_file = if let Some(value) = cli_github.token_file {
+        path_from(&value, cwd, home.as_deref())?
+    } else if let Some(value) = env("BULLSEYE_ISSUEPIPE_LOCAL_TOKEN_FILE") {
+        path_from(Path::new(&value), cwd, home.as_deref())?
+    } else if let Some(value) = file_github.token_file {
+        path_from(
+            &value,
+            loaded.as_ref().and_then(|p| p.parent()).unwrap_or(cwd),
+            home.as_deref(),
+        )?
+    } else {
+        env("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| home.as_ref().map(|h| h.join(".config")))
+            .ok_or("HOME or issuepipe token_file is required")?
+            .join("issuepipe/local-token")
+    };
+    let github = crate::attention::link::Settings {
+        auto_link,
+        issuepipe_url,
+        token_file,
+    };
+    github.validate()?;
     Ok(Settings {
         file: loaded,
         addr,
@@ -270,6 +352,7 @@ pub fn resolve(
         commit_mode,
         integration_ref,
         cache_ttl_secs,
+        github,
     })
 }
 
@@ -300,6 +383,57 @@ pub fn parse_addr(addr: &str) -> Result<(&str, u16), String> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn github_defaults_and_each_override_have_explicit_precedence() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut env = BTreeMap::from([("HOME", root.display().to_string())]);
+        let defaults = resolve(Overrides::default(), |k| env.get(k).cloned(), root).unwrap();
+        assert!(defaults.github.auto_link);
+        assert_eq!(defaults.github.issuepipe_url, "http://127.0.0.1:18761");
+        assert_eq!(
+            defaults.github.token_file,
+            root.join(".config/issuepipe/local-token")
+        );
+        let file = root.join("config.yaml");
+        std::fs::write(&file,"github:\n  auto_link: false\n  issuepipe_url: http://127.0.0.1:19001\n  token_file: ./file-token\n").unwrap();
+        env.insert("BULLSEYE_CONFIG", file.display().to_string());
+        let settings = resolve(Overrides::default(), |k| env.get(k).cloned(), root).unwrap();
+        assert!(!settings.github.auto_link);
+        assert_eq!(settings.github.token_file, root.join("./file-token"));
+        env.insert("BULLSEYE_GITHUB_AUTO_LINK", "true".into());
+        env.insert(
+            "BULLSEYE_ISSUEPIPE_LOCAL_URL",
+            "http://127.0.0.1:19002".into(),
+        );
+        env.insert("BULLSEYE_ISSUEPIPE_LOCAL_TOKEN_FILE", "env-token".into());
+        let settings = resolve(Overrides::default(), |k| env.get(k).cloned(), root).unwrap();
+        assert!(settings.github.auto_link);
+        assert_eq!(settings.github.issuepipe_url, "http://127.0.0.1:19002");
+        assert_eq!(settings.github.token_file, root.join("env-token"));
+        let mut overrides = Overrides::default();
+        peel_args(
+            &[
+                "--no-github-auto-link".into(),
+                "--issuepipe-url=http://127.0.0.1:19003".into(),
+                "--issuepipe-token-file".into(),
+                "cli-token".into(),
+            ],
+            &mut overrides,
+            true,
+        )
+        .unwrap();
+        let settings = resolve(overrides, |k| env.get(k).cloned(), root).unwrap();
+        assert!(!settings.github.auto_link);
+        assert_eq!(settings.github.issuepipe_url, "http://127.0.0.1:19003");
+        assert_eq!(settings.github.token_file, root.join("cli-token"));
+        env.insert(
+            "BULLSEYE_ISSUEPIPE_LOCAL_URL",
+            "https://remote.invalid".into(),
+        );
+        assert!(resolve(Overrides::default(), |k| env.get(k).cloned(), root).is_err());
+    }
 
     #[test]
     fn every_setting_uses_file_then_env_then_cli_including_false_and_zero() {
@@ -347,6 +481,7 @@ mod tests {
                 commit_mode: Some(true),
                 integration_ref: Some("refs/heads/cli".into()),
                 cache_ttl_secs: Some(4),
+                github: None,
             },
             ..Default::default()
         };

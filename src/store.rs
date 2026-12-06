@@ -306,6 +306,7 @@ pub fn discover(start_dir: &Path) -> Option<PathBuf> {
     for _ in 0..MAX_DISCOVER_DEPTH {
         let path = dir.join("bullseye.yaml");
         if path.is_file() {
+            crate::attention::link::discovered(start_dir, &path);
             return Some(path);
         }
         if !dir.pop() {
@@ -380,7 +381,9 @@ fn walk_up_within(start: PathBuf, stop: &Path) -> Option<PathBuf> {
 /// shadow tree. A path-keyed ledger belonging to a single repo is moved
 /// to the repo-keyed location when found (see [`adopt_path_keyed`]).
 pub fn discover_external(root: &Path, cwd: &Path) -> Option<PathBuf> {
-    find_external(root, cwd, true)
+    let path = find_external(root, cwd, true)?;
+    crate::attention::link::discovered(cwd, &path);
+    Some(path)
 }
 
 /// [`discover_external`] with the adoption step switched by `adopt`.
@@ -510,7 +513,12 @@ pub fn discover_anywhere(cwd: &Path) -> Option<PathBuf> {
 /// lies instead of being moved to its repo-keyed home; the next
 /// mutating tool call performs that tidy-up.
 pub fn discover_anywhere_readonly(cwd: &Path) -> Option<PathBuf> {
-    discover(cwd).or_else(|| find_external(&external_root(), cwd, false))
+    if let Some(path) = discover(cwd) {
+        return Some(path);
+    }
+    let path = find_external(&external_root(), cwd, false)?;
+    crate::attention::link::discovered(cwd, &path);
+    Some(path)
 }
 
 /// Target path for a *new* targets file at the requested location.
@@ -539,6 +547,7 @@ pub fn create_at(cwd: &Path, location: Location, project_name: &str) -> Result<P
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
     write_starter_file(&path, project_name)?;
+    crate::attention::link::discovered(cwd, &path);
     Ok(path)
 }
 

@@ -18,10 +18,41 @@ struct Export {
     issues: Vec<crate::github_issues::MasterIssue>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Source {
+    Manual(OwnerConfig),
+    Automatic {
+        key: String,
+        generation: u64,
+        mirror: Mirror,
+    },
+}
+
+impl Source {
+    fn mirror(&self) -> &Mirror {
+        match self {
+            Self::Manual(config) => config.mirror.as_ref().expect("selected manual mirror"),
+            Self::Automatic { mirror, .. } => mirror,
+        }
+    }
+
+    fn automatic<'a>(&self, state: &'a link::State, ledger: &Path) -> Option<&'a link::Ledger> {
+        let Self::Automatic {
+            key, generation, ..
+        } = self
+        else {
+            return None;
+        };
+        state.ledgers.get(ledger).filter(|s| {
+            !s.opted_out && s.generation == *generation && s.connection_key().as_ref() == Some(key)
+        })
+    }
+}
+
 pub(super) struct Workers {
     path: PathBuf,
     changed: Arc<Notify>,
-    tasks: BTreeMap<(PathBuf, i64), (OwnerConfig, JoinHandle<()>)>,
+    tasks: BTreeMap<(PathBuf, i64), (Source, JoinHandle<()>)>,
 }
 
 impl Workers {
@@ -38,18 +69,29 @@ impl Workers {
         let wanted = tokio::task::spawn_blocking(move || {
             let document = read_document(&path)?;
             let mut wanted = BTreeMap::new();
+            let mut manual = BTreeSet::new();
             for (ledger, watch) in document.routes {
                 if watch.config.validate().is_ok()
                     && let Some(mirror) = &watch.config.mirror
-                    && mirror.long_poll
                 {
                     for repo in &mirror.repo_ids {
-                        wanted.insert((ledger.clone(), *repo), watch.config.clone());
+                        manual.insert((ledger.clone(), *repo));
+                        if mirror.long_poll {
+                            wanted.insert(
+                                (ledger.clone(), *repo),
+                                Source::Manual(watch.config.clone()),
+                            );
+                        }
                     }
                 }
             }
-            if wanted.len() > MAX_MIRROR_WORKERS {
-                return Err("total mirror repo limit exceeded".to_string());
+            for (ledger, repo, source) in link::subscriptions(&path)? {
+                if !manual.contains(&(ledger.clone(), repo)) {
+                    wanted.insert((ledger, repo), source);
+                }
+            }
+            if wanted.len() > MAX_MIRROR_WORKERS + link::MAX_LEDGERS {
+                return Err("total source subscription limit exceeded".to_string());
             }
             Ok(wanted)
         })
@@ -140,20 +182,44 @@ async fn fetch(
 fn cursor(
     path: &Path,
     ledger: &Path,
-    config: &OwnerConfig,
+    config: &Source,
     repo: i64,
 ) -> Result<Option<Option<u64>>, String> {
-    Ok(read_document(path)?
-        .routes
-        .get(ledger)
-        .filter(|watch| &watch.config == config)
-        .map(|watch| watch.observation.mirror_revisions.get(&repo).copied()))
+    let document = read_document(path)?;
+    match config {
+        Source::Manual(config) => Ok(document
+            .routes
+            .get(ledger)
+            .filter(|watch| &watch.config == config)
+            .map(|watch| watch.observation.mirror_revisions.get(&repo).copied())),
+        Source::Automatic { .. } => {
+            if document
+                .routes
+                .get(ledger)
+                .and_then(|w| w.config.mirror.as_ref())
+                .is_some_and(|m| m.repo_ids.contains(&repo))
+            {
+                return Ok(None);
+            }
+            let state = link::read(path)?;
+            let Some(source) = config.automatic(&state, ledger) else {
+                return Ok(None);
+            };
+            if link::github_repo(&source.checkout, ledger) != source.repo {
+                return Err(
+                    "GitHub origin changed or unavailable; rediscover this ledger before importing"
+                        .into(),
+                );
+            }
+            Ok(Some(source.revisions.get(&repo).copied()))
+        }
+    }
 }
 
 fn apply_export(
     path: &Path,
     ledger: &Path,
-    config: &OwnerConfig,
+    config: &Source,
     export: Export,
 ) -> Result<bool, String> {
     let Some(cursor) = cursor(path, ledger, config, export.repo_id)? else {
@@ -182,19 +248,53 @@ fn apply_export(
         .map_err(|_| "cannot persist issuepipe evidence; cursor retained")?;
         changed = stats.created > 0 || stats.updated > 0;
     }
-    let _lock = lock(path)?;
-    let mut document = read_document(path)?;
-    if let Some(watch) = document.routes.get_mut(ledger)
-        && &watch.config == config
-    {
-        watch
-            .observation
-            .mirror_revisions
-            .entry(export.repo_id)
-            .and_modify(|rev| *rev = (*rev).max(export.revision))
-            .or_insert(export.revision);
-        watch.observation.mirror_errors.remove(&export.repo_id);
-        save(path, &document)?;
+    match config {
+        Source::Manual(config) => {
+            let _lock = lock(path)?;
+            let mut document = read_document(path)?;
+            if let Some(watch) = document.routes.get_mut(ledger)
+                && &watch.config == config
+            {
+                if watch.observation.mirror_revisions.get(&export.repo_id) == Some(&export.revision)
+                    && !watch
+                        .observation
+                        .mirror_errors
+                        .contains_key(&export.repo_id)
+                {
+                    return Ok(changed);
+                }
+                watch
+                    .observation
+                    .mirror_revisions
+                    .entry(export.repo_id)
+                    .and_modify(|r| *r = (*r).max(export.revision))
+                    .or_insert(export.revision);
+                watch.observation.mirror_errors.remove(&export.repo_id);
+                save(path, &document)?;
+            }
+        }
+        Source::Automatic { .. } => {
+            let _lock = link::acquire(path)?;
+            let mut state = link::read(path)?;
+            if config.automatic(&state, ledger).is_some() {
+                let source = state
+                    .ledgers
+                    .get_mut(ledger)
+                    .expect("selected automatic source");
+                if source.revisions.get(&export.repo_id) == Some(&export.revision)
+                    && !source.errors.contains_key(&export.repo_id)
+                {
+                    return Ok(changed);
+                }
+                source
+                    .revisions
+                    .entry(export.repo_id)
+                    .and_modify(|r| *r = (*r).max(export.revision))
+                    .or_insert(export.revision);
+                source.errors.remove(&export.repo_id);
+                link::write(path, &state)?;
+            }
+        }
     }
     Ok(changed)
 }
@@ -202,22 +302,45 @@ fn apply_export(
 fn record_error(
     path: &Path,
     ledger: &Path,
-    config: &OwnerConfig,
+    config: &Source,
     repo: i64,
     error: String,
 ) -> Result<(), String> {
-    let _lock = lock(path)?;
-    let mut document = read_document(path)?;
-    if let Some(watch) = document.routes.get_mut(ledger)
-        && &watch.config == config
-    {
-        watch.observation.mirror_errors.insert(repo, error);
-        save(path, &document)?;
+    match config {
+        Source::Manual(config) => {
+            let _lock = lock(path)?;
+            let mut document = read_document(path)?;
+            if let Some(watch) = document.routes.get_mut(ledger)
+                && &watch.config == config
+            {
+                if watch.observation.mirror_errors.get(&repo) == Some(&error) {
+                    return Ok(());
+                }
+                watch.observation.mirror_errors.insert(repo, error);
+                save(path, &document)?;
+            }
+        }
+        Source::Automatic { .. } => {
+            let _lock = link::acquire(path)?;
+            let mut state = link::read(path)?;
+            if config.automatic(&state, ledger).is_some() {
+                if state.ledgers[ledger].errors.get(&repo) == Some(&error) {
+                    return Ok(());
+                }
+                state
+                    .ledgers
+                    .get_mut(ledger)
+                    .expect("selected source")
+                    .errors
+                    .insert(repo, error);
+                link::write(path, &state)?;
+            }
+        }
     }
     Ok(())
 }
 
-async fn run(path: PathBuf, ledger: PathBuf, repo: i64, config: OwnerConfig, changed: Arc<Notify>) {
+async fn run(path: PathBuf, ledger: PathBuf, repo: i64, config: Source, changed: Arc<Notify>) {
     let client = match reqwest::Client::builder()
         .no_proxy()
         .connect_timeout(Duration::from_secs(NETWORK_SECONDS))
@@ -231,7 +354,7 @@ async fn run(path: PathBuf, ledger: PathBuf, repo: i64, config: OwnerConfig, cha
             return;
         }
     };
-    let mirror = config.mirror.as_ref().expect("source worker has mirror");
+    let mirror = config.mirror();
     loop {
         let started = tokio::time::Instant::now();
         let (state_path, source_ledger, source_config) =
@@ -240,13 +363,7 @@ async fn run(path: PathBuf, ledger: PathBuf, repo: i64, config: OwnerConfig, cha
             let Some(cursor) = cursor(&state_path, &source_ledger, &source_config, repo)? else {
                 return Ok(None);
             };
-            let token = secure_text(
-                &source_config
-                    .mirror
-                    .as_ref()
-                    .expect("source worker has mirror")
-                    .token_file,
-            )?;
+            let token = secure_text(&source_config.mirror().token_file)?;
             Ok(Some((cursor, token)))
         })
         .await
@@ -367,15 +484,21 @@ mod tests {
         let (_dir, path, ledger, config) = setup();
         let original = std::fs::read(&ledger).unwrap();
         std::fs::write(&ledger, "targets: [broken").unwrap();
-        assert!(apply_export(&path, &ledger, &config, export(1)).is_err());
-        assert_eq!(cursor(&path, &ledger, &config, 42).unwrap(), Some(None));
+        assert!(apply_export(&path, &ledger, &Source::Manual(config.clone()), export(1)).is_err());
+        assert_eq!(
+            cursor(&path, &ledger, &Source::Manual(config.clone()), 42).unwrap(),
+            Some(None)
+        );
         std::fs::write(&ledger, original).unwrap();
-        assert!(apply_export(&path, &ledger, &config, export(1)).unwrap());
-        assert_eq!(cursor(&path, &ledger, &config, 42).unwrap(), Some(Some(1)));
+        assert!(apply_export(&path, &ledger, &Source::Manual(config.clone()), export(1)).unwrap());
+        assert_eq!(
+            cursor(&path, &ledger, &Source::Manual(config.clone()), 42).unwrap(),
+            Some(Some(1))
+        );
         let persisted = std::fs::read(&ledger).unwrap();
         let mut replay = export(1);
         replay.issues[0].body = "A stale response must not overwrite evidence".into();
-        assert!(!apply_export(&path, &ledger, &config, replay).unwrap());
+        assert!(!apply_export(&path, &ledger, &Source::Manual(config.clone()), replay).unwrap());
         assert_eq!(std::fs::read(&ledger).unwrap(), persisted);
         // Simulate the crash window after ledger write but before cursor save.
         let mut document = read_document(&path).unwrap();
@@ -387,10 +510,13 @@ mod tests {
             .mirror_revisions
             .clear();
         save(&path, &document).unwrap();
-        assert!(!apply_export(&path, &ledger, &config, export(1)).unwrap());
+        assert!(!apply_export(&path, &ledger, &Source::Manual(config.clone()), export(1)).unwrap());
         assert_eq!(std::fs::read(&ledger).unwrap(), persisted);
-        assert!(apply_export(&path, &ledger, &config, export(0)).is_err());
-        assert_eq!(cursor(&path, &ledger, &config, 42).unwrap(), Some(Some(1)));
+        assert!(apply_export(&path, &ledger, &Source::Manual(config.clone()), export(0)).is_err());
+        assert_eq!(
+            cursor(&path, &ledger, &Source::Manual(config.clone()), 42).unwrap(),
+            Some(Some(1))
+        );
     }
 
     #[test]
@@ -423,12 +549,15 @@ mod tests {
         }
         let bytes = std::fs::read(&ledger).unwrap();
         assert!(
-            apply_export(&path, &ledger, &config, export(1))
+            apply_export(&path, &ledger, &Source::Manual(config.clone()), export(1))
                 .unwrap_err()
                 .contains("detached HEAD")
         );
         assert_eq!(std::fs::read(&ledger).unwrap(), bytes);
-        assert_eq!(cursor(&path, &ledger, &config, 42).unwrap(), Some(None));
+        assert_eq!(
+            cursor(&path, &ledger, &Source::Manual(config.clone()), 42).unwrap(),
+            Some(None)
+        );
         assert!(
             std::process::Command::new("git")
                 .args(["checkout", "-q", "attention-test"])
@@ -438,32 +567,41 @@ mod tests {
                 .status
                 .success()
         );
-        assert!(apply_export(&path, &ledger, &config, export(1)).unwrap());
-        assert_eq!(cursor(&path, &ledger, &config, 42).unwrap(), Some(Some(1)));
+        assert!(apply_export(&path, &ledger, &Source::Manual(config.clone()), export(1)).unwrap());
+        assert_eq!(
+            cursor(&path, &ledger, &Source::Manual(config.clone()), 42).unwrap(),
+            Some(Some(1))
+        );
     }
 
     #[test]
     fn unchanged_full_export_restores_evidence_removed_by_checkout() {
         let (_dir, path, ledger, config) = setup();
         let before = std::fs::read(&ledger).unwrap();
-        assert!(apply_export(&path, &ledger, &config, export(1)).unwrap());
+        assert!(apply_export(&path, &ledger, &Source::Manual(config.clone()), export(1)).unwrap());
         std::fs::write(&ledger, before).unwrap();
-        assert!(apply_export(&path, &ledger, &config, export(1)).unwrap());
+        assert!(apply_export(&path, &ledger, &Source::Manual(config.clone()), export(1)).unwrap());
         assert!(load_ledger(&ledger).unwrap().targets.contains_key("GH42-7"));
-        assert_eq!(cursor(&path, &ledger, &config, 42).unwrap(), Some(Some(1)));
+        assert_eq!(
+            cursor(&path, &ledger, &Source::Manual(config.clone()), 42).unwrap(),
+            Some(Some(1))
+        );
     }
 
     #[test]
     fn revision_zero_is_a_baseline_and_cancelled_routes_do_not_apply() {
         let (_dir, path, ledger, config) = setup();
-        assert!(apply_export(&path, &ledger, &config, export(0)).unwrap());
+        assert!(apply_export(&path, &ledger, &Source::Manual(config.clone()), export(0)).unwrap());
         assert!(load_ledger(&ledger).unwrap().targets.contains_key("GH42-7"));
-        assert_eq!(cursor(&path, &ledger, &config, 42).unwrap(), Some(Some(0)));
+        assert_eq!(
+            cursor(&path, &ledger, &Source::Manual(config.clone()), 42).unwrap(),
+            Some(Some(0))
+        );
         let before = std::fs::read(&ledger).unwrap();
         let mut document = read_document(&path).unwrap();
         document.routes.remove(&ledger);
         save(&path, &document).unwrap();
-        assert!(!apply_export(&path, &ledger, &config, export(2)).unwrap());
+        assert!(!apply_export(&path, &ledger, &Source::Manual(config.clone()), export(2)).unwrap());
         assert_eq!(std::fs::read(&ledger).unwrap(), before);
     }
 

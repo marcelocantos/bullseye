@@ -144,6 +144,12 @@ the schema-v7 adoption acknowledgement and `--models` CLI flag (v0.61.0+).
 
 ## Product-owner attention (opt-in)
 
+Unreleased: GitHub-backed ledgers automatically link their local issuepipe
+source and follow issue/comment evidence, even without a PO nomination. Each
+ledger can opt out. New open reports wait for explicit local triage; source
+text and author association grant no action authority. See
+[automatic GitHub linking](docs/github-auto-link.md).
+
 Nominate a T3 product-owner thread to receive meaningful ledger changes and
 clock events, even with no panel or agent polling. Configure a private route
 with `bullseye attention --op configure --config-file owner.yaml --cwd DIR`.

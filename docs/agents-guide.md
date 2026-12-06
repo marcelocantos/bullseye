@@ -32,6 +32,11 @@ Record one report outcome with `bullseye_attention op=disposition`, supplying
 `wake_id` in `config`. This upserts PO bookkeeping without a self-wake; an
 identical retry is a no-op. Ordinary context, status and tag edits remain
 observable intent, so do not use them solely to acknowledge the report.
+Unreleased: discovering a GitHub-backed ledger automatically connects its local
+issuepipe source, independently of PO nomination. `bullseye_github_link` /
+`bullseye github-link` expose status, enable, disable (per-ledger opt-out) and
+retry. Imported open reports wait for explicit local triage; author provenance
+never grants action authority. See [automatic linking](github-auto-link.md).
 See [owner attention](owner-attention.md) for setup, revisioned issue comments,
 catch-up, retry and deduplication guarantees.
 

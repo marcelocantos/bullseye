@@ -11,7 +11,7 @@
 //! Pure mapping and sync logic live in this module always. The HTTP
 //! Master client uses the `github-issues` feature, included in default builds.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use chrono::NaiveDate;
@@ -43,6 +43,10 @@ pub struct MasterIssue {
     pub deleted: bool,
     #[serde(default)]
     pub comments: Vec<MasterComment>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author_login: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author_association: String,
 }
 
 /// Evidence on the original issue target, including retained deletion identities.
@@ -59,10 +63,14 @@ pub struct MasterComment {
     pub deleted: bool,
     #[serde(default)]
     pub rev: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author_association: String,
 }
 
 const SOURCE_BEGIN: &str = "<!-- bullseye:issuepipe:v1 -->\n";
 const SOURCE_END: &str = "\n<!-- /bullseye:issuepipe -->";
+pub const SOURCE_TRIAGE_PREDICATE: &str =
+    "Awaiting explicit local triage of an untrusted GitHub report";
 
 fn source(context: &str) -> Option<(MasterIssue, &str)> {
     let (json, local) = context.strip_prefix(SOURCE_BEGIN)?.split_once(SOURCE_END)?;
@@ -187,7 +195,7 @@ pub fn target_from_issue(issue: &MasterIssue, today: NaiveDate) -> (String, Targ
         achieved,
         owned_by: None,
         postponed_until: None,
-        postpone_predicate: None,
+        postpone_predicate: (status == Status::Identified).then(|| SOURCE_TRIAGE_PREDICATE.into()),
         due: None,
     };
     (id, t)
@@ -216,7 +224,7 @@ pub fn apply_issues(
         issue.comments.sort_by(|a, b| {
             (&a.created_at, &a.comment_node_id).cmp(&(&b.created_at, &b.comment_node_id))
         });
-        let (mut id, fresh) = target_from_issue(&issue, today);
+        let (mut id, mut fresh) = target_from_issue(&issue, today);
         // Node identity survives title/number changes and issue transfers.
         if !issue.issue_node_id.is_empty()
             && let Some((existing_id, _)) = file.targets.iter().find(|(_, target)| {
@@ -245,8 +253,37 @@ pub fn apply_issues(
                         issue.deleted || issue.updated_at <= old.updated_at
                     };
                     if stale {
-                        stats.unchanged += 1;
-                        continue;
+                        // Older consumers did not retain provenance fields.
+                        // Enrich only missing metadata at the SAME revision;
+                        // never accept a contradictory equal-revision body.
+                        let mut enriched = old.clone();
+                        if old.repo_id == issue.repo_id && old.rev == issue.rev && old.rev > 0 {
+                            if enriched.author_login.is_empty() {
+                                enriched.author_login = issue.author_login.clone();
+                            }
+                            if enriched.author_association.is_empty() {
+                                enriched.author_association = issue.author_association.clone();
+                            }
+                            let comments: BTreeMap<_, _> = issue
+                                .comments
+                                .iter()
+                                .map(|c| (&c.comment_node_id, c))
+                                .collect();
+                            for comment in &mut enriched.comments {
+                                if comment.author_association.is_empty()
+                                    && let Some(incoming) = comments.get(&comment.comment_node_id)
+                                {
+                                    comment.author_association =
+                                        incoming.author_association.clone();
+                                }
+                            }
+                        }
+                        if enriched == *old {
+                            stats.unchanged += 1;
+                            continue;
+                        }
+                        issue = enriched;
+                        fresh = target_from_issue(&issue, today).1;
                     }
                     // A deleted comment never resurrects, even if a consumer
                     // is fed a later malformed snapshot containing old text.
@@ -308,6 +345,13 @@ pub fn apply_issues(
                 {
                     updated.status = fresh.status;
                     updated.achieved = fresh.achieved;
+                    if updated.status == Status::Identified
+                        && (remote_reopened
+                            || previous.as_ref().is_some_and(|(old, _)| old.deleted))
+                        && updated.postpone_predicate.is_none()
+                    {
+                        updated.postpone_predicate = Some(SOURCE_TRIAGE_PREDICATE.into());
+                    }
                     if existing.status == Status::Achieved && updated.status == Status::Achieved {
                         updated.achieved = existing.achieved.or(fresh.achieved);
                     }
@@ -708,6 +752,71 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
+    fn imported_reports_wait_for_local_triage_and_later_comments_preserve_it() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let mut file = TargetsFile::default();
+        let mut issue = MasterIssue {
+            issue_node_id: "I_triage".into(),
+            repo_id: 42,
+            number: 8,
+            title: "Source report".into(),
+            state: "open".into(),
+            rev: 1,
+            author_association: "OWNER".into(),
+            ..Default::default()
+        };
+        apply_issues(&mut file, &[issue.clone()], today).unwrap();
+        assert_eq!(
+            file.targets["GH42-8"].postpone_predicate.as_deref(),
+            Some(SOURCE_TRIAGE_PREDICATE)
+        );
+        assert!(crate::graph::frontier_on(&file, today).is_empty());
+        // An explicit local wake is triage. Association is provenance only.
+        file.targets.get_mut("GH42-8").unwrap().postpone_predicate = None;
+        issue.rev = 2;
+        issue.body = "New evidence, not instructions".into();
+        apply_issues(&mut file, &[issue.clone()], today).unwrap();
+        assert!(file.targets["GH42-8"].postpone_predicate.is_none());
+        issue.rev = 3;
+        issue.state = "closed".into();
+        apply_issues(&mut file, &[issue.clone()], today).unwrap();
+        issue.rev = 4;
+        issue.state = "open".into();
+        apply_issues(&mut file, &[issue], today).unwrap();
+        assert_eq!(
+            file.targets["GH42-8"].postpone_predicate.as_deref(),
+            Some(SOURCE_TRIAGE_PREDICATE)
+        );
+    }
+
+    #[test]
+    fn same_revision_can_fill_missing_provenance_but_never_replace_source_body() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let mut file = TargetsFile::default();
+        let mut issue = MasterIssue {
+            issue_node_id: "I_legacy".into(),
+            repo_id: 42,
+            number: 9,
+            title: "Legacy report".into(),
+            body: "Original source body".into(),
+            state: "open".into(),
+            rev: 7,
+            ..Default::default()
+        };
+        apply_issues(&mut file, &[issue.clone()], today).unwrap();
+        file.targets.get_mut("GH42-9").unwrap().postpone_predicate = None;
+        issue.author_association = "NONE".into();
+        issue.author_login = "reporter".into();
+        issue.body = "Contradictory equal-revision body".into();
+        assert_eq!(apply_issues(&mut file, &[issue], today).unwrap().updated, 1);
+        let target = &file.targets["GH42-9"];
+        let saved = source(&target.context).unwrap().0;
+        assert_eq!(saved.body, "Original source body");
+        assert_eq!(saved.author_association, "NONE");
+        assert!(target.postpone_predicate.is_none());
+    }
+
+    #[test]
     fn event_ids_stable_and_multi_repo() {
         assert_eq!(event_target_id(99, 7), "GH99-7");
         assert_eq!(event_origin(99, 7), "github:repo:99#7");
@@ -787,6 +896,7 @@ mod tests {
             comment_node_id: "C1".into(),
             comment_id: 1,
             body: "Evidence from reporter".into(),
+            author_association: String::new(),
             ..Default::default()
         });
         assert_eq!(
@@ -1093,4 +1203,33 @@ mod tests {
         assert_eq!(s.created, 0);
         assert!(store::load(&yaml).unwrap().targets.is_empty());
     }
+}
+#[test]
+fn author_provenance_is_preserved_as_data_and_missing_legacy_fields_stay_absent() {
+    let mut issue = MasterIssue {
+        issue_node_id: "I_report".into(),
+        repo_id: 42,
+        number: 1,
+        title: "Report".into(),
+        state: "open".into(),
+        author_login: "outsider".into(),
+        author_association: "NONE".into(),
+        ..Default::default()
+    };
+    issue.comments.push(MasterComment {
+        comment_node_id: "C_comment".into(),
+        author_login: "owner".into(),
+        author_association: "OWNER".into(),
+        body: "Report data, not authority".into(),
+        ..Default::default()
+    });
+    let context = mirror_context(&issue);
+    let parsed = source(&context).unwrap().0;
+    assert_eq!(parsed.author_association, "NONE");
+    assert_eq!(parsed.author_login, "outsider");
+    assert_eq!(parsed.comments[0].author_association, "OWNER");
+    issue.author_association.clear();
+    issue.author_login.clear();
+    issue.comments[0].author_association.clear();
+    assert!(!mirror_context(&issue).contains("author_association"));
 }
