@@ -5,7 +5,7 @@
 #![cfg(feature = "github-issues")]
 
 #[test]
-fn discovered_ledgers_follow_without_a_po_and_opt_out_survives_restart() {
+fn every_linked_issue_keeps_following_without_a_po_or_per_ledger_opt_out() {
     let output = std::process::Command::new("uv")
         .args(["run", "--script", "scripts/github-auto-link-journey.py"])
         .env("BULLSEYE_TEST_BIN", env!("CARGO_BIN_EXE_bullseye"))

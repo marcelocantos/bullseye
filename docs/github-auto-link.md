@@ -1,4 +1,4 @@
-# Automatic GitHub issue evidence (🎯T223, unreleased)
+# Every GitHub issue remains a target (🎯T223, unreleased)
 
 Opening or discovering a ledger with a GitHub `origin` queues its repository
 for the local issuepipe daemon. This is the default: no handwritten repo ID,
@@ -12,7 +12,13 @@ and external ledgers use the same discovery path. Normal origin/worktree
 configuration changes invalidate the identity cache; its existing TTL also
 refreshes unusual Git include/environment configurations.
 
-## Configuration and opt-out
+Every issue in a linked repository export becomes a target, including initially
+closed issues and deletion tombstones. Edits, comments, close/reopen and deletion
+continue updating its source evidence, keyed by `issue_node_id`. Rejecting or
+retiring a report is an explicit local decision on that target, never an intake
+filter. That decision and its local evidence survive later source changes.
+
+## Configuration and status
 
 Defaults need no configuration on a machine running issuepipe locally. Persistent
 overrides go in Bullseye's normal configuration file:
@@ -32,19 +38,15 @@ Per-ledger controls share one entry point:
 
 ```sh
 bullseye github-link --cwd DIR --op status
-bullseye github-link --cwd DIR --op disable
-bullseye github-link --cwd DIR --op enable
 bullseye github-link --cwd DIR --op retry
 ```
 
-The MCP twin is `bullseye_github_link {cwd, op}`. `disable` persists an opt-out
-before queuing any automatic connection, including when it is the first command
-on that ledger. It stops that ledger's automatic following; it neither deletes
-an existing GitHub hook nor disables a manually configured mirror. Other ledgers
-of the same repo can continue following it. The opt-out is local, keyed by the
-canonical ledger path, and survives discovery and restart. A moved ledger must
-be configured at its new path. Explicit manual mirrors take precedence for each
-ledger/repo, so the CV route deployed in v0.65.0 remains the sole writer there.
+The MCP twin is `bullseye_github_link {cwd, op}`. Both surfaces support only
+`status` and `retry`. There is no per-ledger opt-out: Marcelo's clarified policy
+supersedes that earlier proposal. Stored opt-outs from the unreleased predecessor
+are ignored. An attempted `enable` or `disable` returns an explicit error.
+Explicit manual mirrors retain precedence for each ledger/repo, so the CV route
+deployed in v0.65.0 remains the sole writer there.
 
 Global overrides use the normal file < environment < CLI precedence:
 
@@ -54,9 +56,10 @@ Global overrides use the normal file < environment < CLI precedence:
 | `github.issuepipe_url` | `BULLSEYE_ISSUEPIPE_LOCAL_URL` | `--issuepipe-url URL` |
 | `github.token_file` | `BULLSEYE_ISSUEPIPE_LOCAL_TOKEN_FILE` | `--issuepipe-token-file PATH` |
 
-A global disable stops automatic subscriptions without removing their local
-records. Explicit manual attention/mirror routes continue to work. A slim build
-without `github-issues` reports `available: false`.
+The process-wide integration switch pauses automatic workers (also used by
+isolated tests); it does not reject reports, delete targets or persist a
+per-ledger exclusion. Explicit manual attention/mirror routes continue to work.
+A slim build without `github-issues` reports `available: false`.
 
 ## Connect, backfill and recovery
 
@@ -73,7 +76,7 @@ than starting a long-poll at that floor. Subsequent requests use the existing
 durable revision cursor and complete-export reconciliation.
 
 Successful connections survive restart and are shared across discovered ledgers
-of that repo. The queue and opt-outs live in a separate private
+of that repo. The queue and source cursors live in a separate private
 `attention/github-links.yaml` file under Bullseye's data directory; v0.65.0
 owner-route state is unchanged. At most 1024 automatic ledgers are registered,
 in addition to the existing 64 manual mirror subscriptions.
@@ -87,7 +90,7 @@ retry time, completed attempts and mirror cursors. Provider error bodies are
 not copied into status because they can contain sensitive text.
 
 An interrupted or failed backfill may already have created the provider hook
-and readable-set entry; an idempotent retry completes it. Opt-out cancels held
+and readable-set entry; an idempotent retry completes it. Shutdown cancels held
 requests but cannot undo provider work or ledger persistence already in flight.
 Source writes use the normal repository guard and retain their cursor on
 failure. An origin change stops stale automatic imports until rediscovery.
@@ -109,45 +112,54 @@ bullseye commit --cwd DIR --op wake --id GH123-7 --reason 'Triaged locally'
 ```
 
 Later evidence preserves that local decision. A genuine source-managed reopening
-requires fresh triage; active local work is preserved. Disposition bookkeeping
-through `bullseye_attention op=disposition` remains silent and does not clear the
-triage gate. A deliberate local wake is an observable intent change.
+requires fresh triage; active local work and explicit local terminal decisions
+remain preserved, with the remote state retained in the source block.
+Disposition bookkeeping through `bullseye_attention op=disposition` remains
+silent and does not clear the triage gate. A deliberate local wake is an
+observable intent change.
 
 ## Verification
 
 The executable regression runs under `cargo test` and the normal gate, using a
 controlled local provider. It checks discovery during a held connect, backfill,
-source following without a PO, durable cache/opt-out, request cancellation,
-local triage and later evidence, and external ledgers sharing one connection.
+source following without a PO, durable cache, ignored obsolete opt-outs, refusal
+of per-ledger exclusion, close/reopen/tombstones, local rejection and later
+evidence, and external ledgers sharing one connection.
 
 `make test-github-auto-link` is the standing live journey. It uses the real local
 issuepipe/GitHub backend and existing CV issue/comment data, with a disposable
 git ledger, private data/configuration, another port and no owner nomination.
 It creates no new public reports and never shares the production ledger.
 
-### Activated evidence, 2026-12-06
+### Verification history
 
-- **cv job 216, `make gate-checks`: passed.** Formatting, Clippy, the full
+The earlier automatic-link proposal was verified in commit 76e666a, including
+live issuepipe backfill. Its per-ledger opt-out behavior is superseded by the
+policy above; those old results do not attest the revised behavior.
+
+### Activated evidence for the corrected policy, 2026-12-06
+
+- **cv job 221, `make gate-checks`: passed.** Formatting, Clippy, the full
   isolated test suite, the 199-package license bundle and every declared ledger
-  check passed. The executable regression above runs in that suite; its
-  controlled provider proves held-connect independence, later source revisions,
-  triage preservation and external-ledger connection sharing.
-- **cv job 212, `make test-github-auto-link`: passed against the real local
-  issuepipe/GitHub service.** The signed tree binary automatically connected
-  CV repository 1162403821 and imported the existing issues and comments into
-  disposable targets GH1162403821-10 and GH1162403821-11. No PO was nominated.
-  A restart retained one completed connect; MCP disable and enable, checked
-  through CLI status, proved durable opt-out and resumption. No public issue
-  or comment was created for this test.
-- **cv job 210, `cargo test --lib`: 298 passed, none failed or ignored.** This
-  includes manual-route precedence, immediate identity/discovery agreement on
-  origin changes, retry classification and source-trust/triage regressions.
-- **cv job 213, `cargo check --no-default-features --lib --bin bullseye`:
-  passed.** The slim build emits unused-item warnings for feature-gated
-  attention helpers; the default-feature gate passed Clippy.
+  check passed. The production automatic-link registry remained absent.
+- **cv job 219, `cargo test --lib`: 299 passed, none failed or ignored.** A
+  lifecycle regression imports open, closed and tombstoned issues, then proves
+  edits, comments, close/reopen and deletion preserve node identity and explicit
+  local rejection/achievement while source evidence keeps changing. Existing
+  comment-deletion, stale replay, source trust and manual-priority tests pass.
+- **cv job 220, executable daemon regression: passed.** The controlled provider
+  proves restart catch-up despite an obsolete stored opt-out, refusal of
+  per-ledger exclusion through both MCP and CLI, close/reopen/tombstones on one
+  target, preserved local rejection, held-connect clock independence and
+  external-ledger connection sharing. This regression also ran in job 221.
+- **cv job 222, `make test-github-auto-link`: passed with the real local
+  issuepipe/GitHub backend.** The signed tree binary automatically backfilled
+  CV repository 1162403821's existing issues/comments into a disposable ledger
+  without a PO. Restart retained one completed connect; an obsolete stored
+  opt-out did not disable following, and both MCP and CLI refused enable/disable.
+  No new public issues or comments were created.
 
-This is local, unreleased verification. The shared daemon remains v0.65.0;
-its CV ledger and manual route were not replaced by the test. Tests left no
-automatic-link registry in the production data directory. The live journey
-uses existing source data; deterministic later revisions and held/failing
-provider conditions belong to the controlled regression, not that live run.
+This is local, unreleased verification. The shared daemon remains v0.65.0 and
+its CV manual route is unchanged. The live journey uses existing source data;
+deterministic source lifecycle changes and held/failing provider conditions
+belong to the controlled regression, not that live run.

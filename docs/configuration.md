@@ -67,7 +67,7 @@ Relative file selections resolve from the working directory. Relative
 data directories resolve from the working directory. `~` and `~/...` use
 `HOME`; shell `$VARIABLE` substitution inside YAML is not performed.
 The same path rules apply to `github.token_file`; its default honors an absolute
-`XDG_CONFIG_HOME`. See [automatic linking and per-ledger opt-out](github-auto-link.md).
+`XDG_CONFIG_HOME`. See [automatic linking and issue lifecycle](github-auto-link.md).
 
 The location default only affects creating new ledgers; existing discovery
 is unchanged. T3's loopback restriction applies regardless of the source of
