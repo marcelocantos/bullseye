@@ -35,3 +35,33 @@ local achievement-date preservation and source transfer-back handling.
 The live CV pilot is recorded below once deployment and real-ledger receipts
 have been verified. The stable ledger and bound PO destination were confirmed
 by CV's owner before any writer was enabled.
+
+## v0.64.0 release and deployment
+
+Release tree `cb0fa15fbb05` passed `make gate` as cv job 73, including its
+clean-tree attestation. Packages passed as job 75 for darwin-arm64,
+linux-amd64 and linux-arm64. The native archive was checked for version,
+identifier `com.marcelocantos.bullseye` and Canticode team `N29CRQ669R`.
+
+Publish/install/activation job 83 passed. The CLI and pinned listener report
+`bullseye 0.64.0 (cb0fa15fbb05)`. Listener PID 18518 serves port 18743. An
+independent Streamable HTTP client initialized `/mcp`, saw server version
+0.64.0, listed `bullseye_attention`, and called its status operation. The
+`/plugins/t3` probe returned the expected plugin and all four scopes. The
+published-artifact probe downloaded the release separately and passed all
+three reachability/repair checks.
+
+Before release, the tree consumer read issuepipe v0.3.0's real revisioned
+export into a disposable copy of CV's ledger: created=4 with comment node
+identities; a second identical poll reported created=0, updated=0, unchanged=4.
+An additional isolated daemon verified today's inclusive due/postponement
+boundary and that a due target with a future date gate/predicate stayed blocked.
+
+## CV pilot hold and new source design
+
+No CV route or production writer was enabled. Before activation, Marcelo
+changed issuepipe's approved design to Cloud Function/Firestore durable ingest
+and a laptop realtime daemon. The pilot remains on hold until that provider
+is verified. 🎯T222.1 tracks Bullseye's local-token, revision-long-poll consumer
+adaptation. The original Fly/GitHub-token route was only prepared privately;
+it was never registered with the daemon.
