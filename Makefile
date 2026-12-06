@@ -45,7 +45,7 @@ gate-checks:
 # gate. Without this step `checks:` is documentation. Uses the just-built
 # debug binary, not an installed one — the gate must adjudicate this tree.
 	@log=$$(mktemp); \
-	  if cargo run --quiet -- run-checks --all --cwd . >"$$log" 2>&1; then \
+	  if uv run --script scripts/test-isolated.py --command cargo run --quiet -- run-checks --all --cwd . >"$$log" 2>&1; then \
 	    echo "✓ declared checks"; grep -E '^(Gate passed|No target)' "$$log" || true; \
 	  else echo "✗ declared checks"; cat "$$log"; rm -f "$$log"; exit 1; fi; rm -f "$$log"
 

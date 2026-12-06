@@ -21,12 +21,15 @@ const BIN: &str = env!("CARGO_BIN_EXE_bullseye");
 /// vellum-view 18742, bullseye's own default 18743).
 const TEST_PORT: u16 = 18797;
 
-struct Server(Child);
+struct Server {
+    process: Child,
+    _data: Option<tempfile::TempDir>,
+}
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.process.kill();
+        let _ = self.process.wait();
     }
 }
 
@@ -88,9 +91,11 @@ fn start(port: u16) -> Server {
 }
 
 fn start_with_gate_home(port: u16, gate_home: Option<&std::path::Path>) -> Server {
+    let data = tempfile::tempdir().unwrap();
     let mut cmd = Command::new(BIN);
     cmd.env("BULLSEYE_GITHUB_AUTO_LINK", "0");
-    cmd.arg("--no-config");
+    cmd.env("BULLSEYE_DATA_DIR", data.path());
+    cmd.args(["--no-config", "--no-t3-plugin", "--no-commit-mode"]);
     if let Some(home) = gate_home {
         cmd.env("JEVONS_HOME", home);
     }
@@ -100,7 +105,10 @@ fn start_with_gate_home(port: u16, gate_home: Option<&std::path::Path>) -> Serve
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn bullseye serve");
-    let server = Server(child);
+    let server = Server {
+        process: child,
+        _data: Some(data),
+    };
 
     // Wait for the listener rather than sleeping a fixed amount.
     for _ in 0..100 {
@@ -126,6 +134,61 @@ fn initialize(port: u16) -> (String, String) {
         Some(&session),
     );
     (body, session)
+}
+
+#[test]
+fn server_helpers_never_open_inherited_attention_state() {
+    const PROBE_ROOT: &str = "BULLSEYE_TEST_INHERITED_DATA_PROBE";
+    const CANARY: &str =
+        "# Parent state must remain untouched.\nversion: 1\nsequence: 77\nroutes: {}\n";
+    if let Some(root) = std::env::var_os(PROBE_ROOT) {
+        let _server = start(TEST_PORT + 20);
+        for _ in 0..50 {
+            assert!(
+                std::fs::read_to_string(std::path::Path::new(&root).join("attention/routes.yaml"))
+                    .unwrap()
+                    == CANARY,
+                "test daemon opened and rewrote inherited attention state; it could load production routes"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        return;
+    }
+    // A separate test process makes the inherited-default-root trap explicit
+    // without changing this parallel test process's environment.
+    let inherited = tempfile::tempdir().unwrap();
+    std::fs::create_dir(inherited.path().join("attention")).unwrap();
+    std::fs::write(inherited.path().join("attention/routes.yaml"), CANARY).unwrap();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "server_helpers_never_open_inherited_attention_state",
+            "--nocapture",
+        ])
+        .env(PROBE_ROOT, inherited.path())
+        .env("BULLSEYE_DATA_DIR", inherited.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "probe did not run"
+    );
+    assert_eq!(
+        std::fs::read_to_string(inherited.path().join("attention/routes.yaml")).unwrap(),
+        CANARY
+    );
+    assert_eq!(
+        std::fs::read_dir(inherited.path().join("attention"))
+            .unwrap()
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -220,8 +283,8 @@ fn model_preferences_cli_and_live_mcp_share_persistence_and_filtering() {
         .local_addr()
         .unwrap()
         .port();
-    let mut server = Server(
-        Command::new(BIN)
+    let mut server = Server {
+        process: Command::new(BIN)
             .env("BULLSEYE_GITHUB_AUTO_LINK", "0")
             .arg("--no-config")
             .args(["serve", "--addr", &format!("127.0.0.1:{port}")])
@@ -233,10 +296,14 @@ fn model_preferences_cli_and_live_mcp_share_persistence_and_filtering() {
             .stderr(Stdio::null())
             .spawn()
             .unwrap(),
-    );
+        _data: None,
+    };
     let deadline = Instant::now() + Duration::from_secs(15);
     while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(server.0.try_wait().unwrap().is_none(), "daemon exited");
+        assert!(
+            server.process.try_wait().unwrap().is_none(),
+            "daemon exited"
+        );
         assert!(Instant::now() < deadline, "daemon never listened");
         std::thread::sleep(Duration::from_millis(25));
     }

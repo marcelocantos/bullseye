@@ -71,6 +71,26 @@ const SOURCE_BEGIN: &str = "<!-- bullseye:issuepipe:v1 -->\n";
 const SOURCE_END: &str = "\n<!-- /bullseye:issuepipe -->";
 pub const SOURCE_TRIAGE_PREDICATE: &str =
     "Awaiting explicit local triage of an untrusted GitHub report";
+const EXTERNAL_REPORT_TAG: &str = "external-report";
+
+// This classifies provenance only. Even these associations grant no authority.
+fn external_report(association: &str) -> bool {
+    !matches!(association, "OWNER" | "MEMBER" | "COLLABORATOR")
+}
+
+fn source_tags(issue: &MasterIssue) -> Vec<String> {
+    let mut tags = labels_from_json(&issue.labels_json);
+    if (external_report(&issue.author_association)
+        || issue
+            .comments
+            .iter()
+            .any(|c| external_report(&c.author_association)))
+        && !tags.iter().any(|tag| tag == EXTERNAL_REPORT_TAG)
+    {
+        tags.push(EXTERNAL_REPORT_TAG.into());
+    }
+    tags
+}
 
 fn source(context: &str) -> Option<(MasterIssue, &str)> {
     let (json, local) = context.strip_prefix(SOURCE_BEGIN)?.split_once(SOURCE_END)?;
@@ -145,9 +165,19 @@ fn stub_acceptance(url: &str) -> Vec<String> {
 fn mirror_context(issue: &MasterIssue) -> String {
     // JSON escapes embedded newlines, so report text cannot forge a boundary.
     // The suffix belongs to the PO and survives subsequent mirror updates.
+    let mut evidence = serde_json::to_value(issue).expect("serializable issue");
+    evidence["external_report"] = external_report(&issue.author_association).into();
+    for (value, comment) in evidence["comments"]
+        .as_array_mut()
+        .expect("comment array")
+        .iter_mut()
+        .zip(&issue.comments)
+    {
+        value["external_report"] = external_report(&comment.author_association).into();
+    }
     format!(
         "{SOURCE_BEGIN}{}{SOURCE_END}",
-        serde_json::to_string_pretty(issue).expect("serializable issue")
+        serde_json::to_string_pretty(&evidence).expect("serializable issue")
     )
 }
 
@@ -187,7 +217,7 @@ pub fn target_from_issue(issue: &MasterIssue, today: NaiveDate) -> (String, Targ
         depends_on: Vec::new(),
         cross_depends: Vec::new(),
         cross_enables: Vec::new(),
-        tags: labels_from_json(&issue.labels_json),
+        tags: source_tags(issue),
         strategy: None,
         models: None,
         origin: event_origin(issue.repo_id, issue.number),
@@ -241,7 +271,7 @@ pub fn apply_issues(
             }
             Some(existing) => {
                 let previous = source(&existing.context);
-                if let Some((old, _)) = &previous {
+                if let Some((old, local)) = &previous {
                     let stale = if old.repo_id == issue.repo_id {
                         (old.rev > 0 && issue.rev <= old.rev)
                             || (old.rev == 0
@@ -278,7 +308,18 @@ pub fn apply_issues(
                                 }
                             }
                         }
-                        if enriched == *old {
+                        // Older source blocks also lack the derived external
+                        // markers. Re-render only the retained old evidence,
+                        // never a contradictory equal-revision payload.
+                        let current_projection = format!("{}{local}", mirror_context(&enriched));
+                        let missing_external_tag = source_tags(&enriched)
+                            .iter()
+                            .any(|tag| tag == EXTERNAL_REPORT_TAG)
+                            && !existing.tags.iter().any(|tag| tag == EXTERNAL_REPORT_TAG);
+                        if enriched == *old
+                            && existing.context == current_projection
+                            && !missing_external_tag
+                        {
                             stats.unchanged += 1;
                             continue;
                         }
@@ -314,7 +355,7 @@ pub fn apply_issues(
                 }
                 updated.tags = fresh.tags;
                 if let Some((old, _)) = &previous {
-                    let previous_labels = labels_from_json(&old.labels_json);
+                    let previous_labels = source_tags(old);
                     for tag in existing
                         .tags
                         .iter()
@@ -974,6 +1015,140 @@ mod tests {
         apply_issues(&mut file, &[issue], today).unwrap();
         assert_eq!(file.targets.len(), 1);
         assert_eq!(file.targets["GH42-7"].status, Status::Identified);
+    }
+
+    #[test]
+    fn external_markers_classify_provenance_without_granting_authority() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        for (association, external) in [
+            ("OWNER", false),
+            ("MEMBER", false),
+            ("COLLABORATOR", false),
+            ("CONTRIBUTOR", true),
+            ("FIRST_TIME_CONTRIBUTOR", true),
+            ("NONE", true),
+            ("", true),
+            ("UNKNOWN", true),
+            ("owner", true),
+        ] {
+            let issue = MasterIssue {
+                issue_node_id: "I_classification".into(),
+                repo_id: 42,
+                number: 1,
+                title: "A report".into(),
+                state: "open".into(),
+                author_association: association.into(),
+                ..Default::default()
+            };
+            let (_, target) = target_from_issue(&issue, today);
+            let (json, _) = target
+                .context
+                .strip_prefix(SOURCE_BEGIN)
+                .unwrap()
+                .split_once(SOURCE_END)
+                .unwrap();
+            let evidence: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert_eq!(evidence["external_report"], external, "{association}");
+            assert_eq!(
+                target.tags.iter().any(|tag| tag == EXTERNAL_REPORT_TAG),
+                external
+            );
+            assert_eq!(
+                target.postpone_predicate.as_deref(),
+                Some(SOURCE_TRIAGE_PREDICATE)
+            );
+        }
+    }
+
+    #[test]
+    fn external_comments_mark_owner_reports_and_classification_tracks_provenance_changes() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let mut file: TargetsFile =
+            serde_yaml_ng::from_str("schema_version: 7\ntargets: {}\n").unwrap();
+        let mut issue = MasterIssue {
+            issue_node_id: "I_mixed".into(),
+            repo_id: 42,
+            number: 1,
+            rev: 1,
+            title: "Owner report".into(),
+            state: "open".into(),
+            author_association: "OWNER".into(),
+            comments: vec![MasterComment {
+                comment_node_id: "C_guest".into(),
+                author_association: "NONE".into(),
+                body: "External evidence".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        apply_issues(&mut file, &[issue.clone()], today).unwrap();
+        let target = file.targets.get_mut("GH42-1").unwrap();
+        assert!(target.tags.iter().any(|tag| tag == EXTERNAL_REPORT_TAG));
+        let (json, _) = target
+            .context
+            .strip_prefix(SOURCE_BEGIN)
+            .unwrap()
+            .split_once(SOURCE_END)
+            .unwrap();
+        let evidence: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(evidence["external_report"], false);
+        assert_eq!(evidence["comments"][0]["external_report"], true);
+        target.postpone_predicate = None; // Explicit local triage remains local.
+        target.tags.push("local-review".into());
+        issue.rev = 2;
+        issue.comments[0].author_association = "COLLABORATOR".into();
+        apply_issues(&mut file, &[issue], today).unwrap();
+        let target = &file.targets["GH42-1"];
+        assert!(!target.tags.iter().any(|tag| tag == EXTERNAL_REPORT_TAG));
+        assert!(target.tags.iter().any(|tag| tag == "local-review"));
+        assert!(target.postpone_predicate.is_none());
+        assert!(target.context.contains("External evidence"));
+    }
+
+    #[test]
+    fn legacy_markers_are_enriched_at_same_revision_without_accepting_new_source_text() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let mut file: TargetsFile =
+            serde_yaml_ng::from_str("schema_version: 7\ntargets: {}\n").unwrap();
+        let mut issue = MasterIssue {
+            issue_node_id: "I_legacy_markers".into(),
+            repo_id: 42,
+            number: 1,
+            rev: 8,
+            title: "Original title".into(),
+            body: "Retained body".into(),
+            state: "open".into(),
+            author_association: "NONE".into(),
+            ..Default::default()
+        };
+        let (id, mut target) = target_from_issue(&issue, today);
+        target.context = format!(
+            "{SOURCE_BEGIN}{}{SOURCE_END}\nLocal disposition.",
+            serde_json::to_string_pretty(&issue).unwrap()
+        );
+        target.tags.clear();
+        target.postpone_predicate = None;
+        file.targets.insert(id, target);
+        issue.title = "Contradictory title".into();
+        issue.body = "Contradictory body".into();
+        assert_eq!(
+            apply_issues(&mut file, &[issue.clone()], today)
+                .unwrap()
+                .updated,
+            1
+        );
+        let target = &file.targets["GH42-1"];
+        assert_eq!(target.name, "Original title");
+        assert!(target.context.contains("Retained body"));
+        assert!(!target.context.contains("Contradictory"));
+        assert!(target.context.contains("\"external_report\": true"));
+        assert!(target.context.ends_with("Local disposition."));
+        assert!(target.tags.iter().any(|tag| tag == EXTERNAL_REPORT_TAG));
+        assert!(target.postpone_predicate.is_none());
+        assert_eq!(
+            apply_issues(&mut file, &[issue], today).unwrap().unchanged,
+            1
+        );
     }
 
     #[test]

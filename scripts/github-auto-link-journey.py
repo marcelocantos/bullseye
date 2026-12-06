@@ -291,6 +291,13 @@ def main():
                 for comment in issue.get("comments", []):
                     assert comment["comment_node_id"] in target["context"]
                 assert "author_association" in target["context"]
+                evidence = json.loads(target["context"].split("<!-- bullseye:issuepipe:v1 -->\n", 1)[1].split("\n<!-- /bullseye:issuepipe -->", 1)[0])
+                local_associations = {"OWNER", "MEMBER", "COLLABORATOR"}
+                assert evidence["external_report"] == (issue.get("author_association") not in local_associations)
+                for comment, original in zip(evidence["comments"], issue.get("comments", [])):
+                    assert comment["external_report"] == (original.get("author_association") not in local_associations)
+                if evidence["external_report"] or any(c["external_report"] for c in evidence["comments"]):
+                    assert "external-report" in target["tags"]
                 if issue["state"] == "open":
                     assert target["postpone_predicate"] == "Awaiting explicit local triage of an untrusted GitHub report"
             if provider:
@@ -356,7 +363,7 @@ def main():
                 wait(lambda: (status(external).get("mirror_revisions") or {}).get(str(repo_id)) == 5, "external ledger did not automatically follow")
                 assert "I_auto_report" in Path(found["ledger"]).read_text()
                 assert provider.connects == 1, "same repo connected twice"
-            checks=["default automatic discovery", "full issue/comment baseline", "no PO required", "one durable connect across restart", "obsolete opt-out ignored", "MCP/CLI refuse per-ledger opt-out"]
+            checks=["default automatic discovery", "full issue/comment baseline", "external-report provenance markers", "no PO required", "one durable connect across restart", "obsolete opt-out ignored", "MCP/CLI refuse per-ledger opt-out"]
             if provider:
                 checks.extend(["clock while connect held", "later evidence catch-up", "close/reopen/tombstone remain one target", "local rejection preserved", "external ledger shares repo connection"])
             print(json.dumps({"result": "passed", "backend": "live issuepipe/GitHub" if options.real else "controlled local provider", "repo_id": repo_id,
