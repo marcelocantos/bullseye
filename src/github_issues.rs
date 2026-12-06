@@ -364,6 +364,8 @@ pub fn sync_once(
             }
         }
     }
+    crate::handler::ensure_mutation_allowed(yaml_path, &yaml_path.to_string_lossy())
+        .map_err(|e| e.to_string())?;
     store::with_locked_mutation(yaml_path, |file| {
         let stats = apply_issues(file, &all, today)?;
         Ok::<ApplyStats, String>(stats)

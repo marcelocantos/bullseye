@@ -662,6 +662,7 @@ pub fn request(cwd: &str, op: &str, input: Option<&str>) -> Result<String, Strin
         .map_err(|e| e.to_string())?;
     let path = location();
     if op == "disposition" {
+        crate::handler::ensure_mutation_allowed(&ledger, cwd).map_err(|e| e.to_string())?;
         let _lock = lock(&path)?;
         let document = read_document(&path)?;
         let owner = &document
@@ -786,6 +787,54 @@ mod tests {
     }
     pub(super) fn file() -> TargetsFile {
         serde_yaml_ng::from_str(include_str!("../tests/fixtures/bullseye.yaml")).unwrap()
+    }
+
+    #[test]
+    fn disposition_honors_the_shared_checkout_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        config::set_external_root_override(Some(dir.path().join("data")));
+        let ledger = dir.path().join("bullseye.yaml");
+        let file = file();
+        store::save(&ledger, &file).unwrap();
+        let config = serde_json::to_string(&watch(&file).config).unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        request(cwd, "configure", Some(&config)).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", "bullseye.yaml"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "Fixture",
+            ],
+            vec!["checkout", "--detach", "-q"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(dir.path())
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        let bytes = std::fs::read(&ledger).unwrap();
+        let error = request(
+            cwd,
+            "disposition",
+            Some(
+                r#"{"target":"T2","report_id":"report","decision":"accepted","reason":"Verified"}"#,
+            ),
+        )
+        .unwrap_err();
+        assert!(error.contains("detached HEAD"), "{error}");
+        assert_eq!(std::fs::read(&ledger).unwrap(), bytes);
+        config::set_external_root_override(None);
     }
     pub(super) fn watch(file: &TargetsFile) -> Watch {
         Watch {

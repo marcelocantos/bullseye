@@ -172,6 +172,8 @@ fn apply_export(
     )?;
     let mut changed = false;
     if planned.created > 0 || planned.updated > 0 {
+        crate::handler::ensure_mutation_allowed(ledger, &ledger.to_string_lossy())
+            .map_err(|e| e.to_string())?;
         // Persist first. A crash before cursor persistence replays this complete
         // export; per-issue revisions make the ledger update idempotent.
         let stats = crate::store::with_locked_mutation(ledger, |file| {
@@ -388,6 +390,55 @@ mod tests {
         assert!(!apply_export(&path, &ledger, &config, export(1)).unwrap());
         assert_eq!(std::fs::read(&ledger).unwrap(), persisted);
         assert!(apply_export(&path, &ledger, &config, export(0)).is_err());
+        assert_eq!(cursor(&path, &ledger, &config, 42).unwrap(), Some(Some(1)));
+    }
+
+    #[test]
+    fn unsafe_checkout_keeps_evidence_and_cursor_until_the_branch_returns() {
+        let (dir, path, ledger, config) = setup();
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", "bullseye.yaml"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "Fixture",
+            ],
+            vec!["checkout", "-qb", "attention-test"],
+            vec!["checkout", "--detach", "-q"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(dir.path())
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        let bytes = std::fs::read(&ledger).unwrap();
+        assert!(
+            apply_export(&path, &ledger, &config, export(1))
+                .unwrap_err()
+                .contains("detached HEAD")
+        );
+        assert_eq!(std::fs::read(&ledger).unwrap(), bytes);
+        assert_eq!(cursor(&path, &ledger, &config, 42).unwrap(), Some(None));
+        assert!(
+            std::process::Command::new("git")
+                .args(["checkout", "-q", "attention-test"])
+                .current_dir(dir.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(apply_export(&path, &ledger, &config, export(1)).unwrap());
         assert_eq!(cursor(&path, &ledger, &config, 42).unwrap(), Some(Some(1)));
     }
 
