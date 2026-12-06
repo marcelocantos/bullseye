@@ -186,7 +186,7 @@ async fn main() -> SdkResult<()> {
                 let args = &rest[1..];
                 if has_flag(args, "--help") {
                     println!(
-                        "bullseye github-link [--cwd DIR] [--op status|enable|disable|retry]\nAutomatic GitHub linking follows the ledger's origin. disable opts this ledger out; manual mirrors remain explicit. See docs/github-auto-link.md."
+                        "bullseye github-link [--cwd DIR] [--op status|retry]\nAutomatic GitHub linking follows the ledger's origin. Every linked issue remains synchronized; local rejection is recorded on its target. See docs/github-auto-link.md."
                     );
                     process::exit(0);
                 }
@@ -398,9 +398,9 @@ fn print_help() {
         "    Default config: $XDG_CONFIG_HOME/bullseye/config.yaml or ~/.config/bullseye/config.yaml"
     );
     println!("    Precedence: defaults < config file < environment < command line");
-    println!("    bullseye github-link [--cwd DIR] [--op status|enable|disable|retry]");
+    println!("    bullseye github-link [--cwd DIR] [--op status|retry]");
     println!(
-        "                               GitHub origins link automatically; disable opts out this ledger."
+        "                               GitHub origins link automatically; every known issue remains synchronized."
     );
     println!(
         "    --[no-]github-auto-link, --issuepipe-url URL, --issuepipe-token-file PATH override github settings."

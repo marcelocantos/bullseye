@@ -2,11 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! GitHub discovery queues durable local issuepipe connections. This file is
-//! separate from owner routes: an upgrade/rollback cannot erase opt-outs, and
-//! a ledger needs no nominated PO to follow its issue evidence.
+//! separate from owner routes: a ledger needs no nominated PO to follow every
+//! known issue throughout its lifetime.
 
 use super::*;
-use std::cell::Cell;
 
 pub(super) const MAX_LEDGERS: usize = 1024;
 const MAX_REPO_NAME_BYTES: usize = 1024;
@@ -39,7 +38,6 @@ pub(super) struct Ledger {
     pub repo: Option<String>,
     pub checkout: PathBuf,
     pub settings: Settings,
-    pub opted_out: bool,
     pub generation: u64,
     #[serde(default)]
     pub revisions: BTreeMap<i64, u64>,
@@ -120,19 +118,6 @@ pub(super) fn write(routes: &Path, state: &State) -> Result<(), String> {
     save(&location(routes), state)
 }
 
-thread_local! { static SUPPRESSED: Cell<bool> = const { Cell::new(false) }; }
-
-fn without_discovery<T>(f: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            SUPPRESSED.set(self.0);
-        }
-    }
-    let _restore = Restore(SUPPRESSED.replace(true));
-    f()
-}
-
 pub(super) fn github_repo(cwd: &Path, ledger: &Path) -> Option<String> {
     let parent = ledger.parent()?;
     let dir = if cwd.starts_with(parent) { parent } else { cwd };
@@ -154,14 +139,12 @@ fn register(
     checkout: &Path,
     repo: Option<String>,
     settings: &Settings,
-    opted_out: Option<bool>,
 ) -> Result<(), String> {
     let _lock = acquire(routes)?;
     let mut state = read(routes)?;
     if let Some(old) = state.ledgers.get_mut(ledger)
         && old.repo == repo
         && &old.settings == settings
-        && opted_out.is_none_or(|disabled| disabled == old.opted_out)
     {
         if old.checkout != checkout {
             old.checkout = checkout.into();
@@ -169,14 +152,13 @@ fn register(
         }
         return Ok(());
     }
-    if repo.is_none() && opted_out.is_none() && !state.ledgers.contains_key(ledger) {
+    if repo.is_none() && !state.ledgers.contains_key(ledger) {
         return Ok(());
     }
     if !state.ledgers.contains_key(ledger) && state.ledgers.len() >= MAX_LEDGERS {
         return Err("automatic GitHub ledger limit reached (1024)".into());
     }
     let old = state.ledgers.get(ledger);
-    let disabled = opted_out.unwrap_or_else(|| old.is_some_and(|old| old.opted_out));
     let generation = old.map_or(Ok(1), |old| {
         old.generation
             .checked_add(1)
@@ -190,7 +172,6 @@ fn register(
         repo,
         checkout: checkout.into(),
         settings: settings.clone(),
-        opted_out: disabled,
         generation,
         revisions,
         errors: BTreeMap::new(),
@@ -210,9 +191,6 @@ fn register(
 
 /// Discovery remains a local operation. Only the supervised daemon connects.
 pub fn discovered(cwd: &Path, ledger: &Path) {
-    if SUPPRESSED.get() {
-        return;
-    }
     #[cfg(feature = "github-issues")]
     if let Some(settings) = crate::settings::current().map(|s| &s.github)
         && settings.auto_link
@@ -228,7 +206,6 @@ pub fn discovered(cwd: &Path, ledger: &Path) {
                     &cwd,
                     github_repo(&cwd, &ledger),
                     settings,
-                    None,
                 )
             });
         if let Err(error) = result {
@@ -243,7 +220,13 @@ pub fn request(cwd: &str, op: &str) -> Result<String, String> {
     if !cfg!(feature = "github-issues") && op != "status" {
         return Err("GitHub linking is unavailable: build with github-issues".into());
     }
-    let ledger = without_discovery(|| store::discover_anywhere_readonly(Path::new(cwd)))
+    if !matches!(op, "status" | "retry") {
+        return Err(
+            "GitHub linking op must be status or retry; every linked issue remains synchronized"
+                .into(),
+        );
+    }
+    let ledger = store::discover_anywhere_readonly(Path::new(cwd))
         .ok_or("no ledger for GitHub linking")?
         .canonicalize()
         .map_err(|e| e.to_string())?;
@@ -253,14 +236,6 @@ pub fn request(cwd: &str, op: &str) -> Result<String, String> {
     let path = super::location();
     let cwd = Path::new(cwd).canonicalize().map_err(|e| e.to_string())?;
     match op {
-        "enable" | "disable" => register(
-            &path,
-            &ledger,
-            &cwd,
-            github_repo(&cwd, &ledger),
-            settings,
-            Some(op == "disable"),
-        )?,
         "retry" => {
             let _lock = acquire(&path)?;
             let mut state = read(&path)?;
@@ -278,17 +253,10 @@ pub fn request(cwd: &str, op: &str) -> Result<String, String> {
         }
         "status" => {
             if cfg!(feature = "github-issues") && settings.auto_link {
-                register(
-                    &path,
-                    &ledger,
-                    &cwd,
-                    github_repo(&cwd, &ledger),
-                    settings,
-                    None,
-                )?;
+                register(&path, &ledger, &cwd, github_repo(&cwd, &ledger), settings)?;
             }
         }
-        _ => return Err("GitHub linking op must be status, enable, disable or retry".into()),
+        _ => unreachable!("validated GitHub link operation"),
     }
     let state = read(&path)?;
     let source = state.ledgers.get(&ledger);
@@ -296,7 +264,7 @@ pub fn request(cwd: &str, op: &str) -> Result<String, String> {
         .and_then(|s| s.connection_key())
         .and_then(|key| state.connections.get(&key));
     let connection=connection.map(|c|json!({"repo_id":c.repo_id,"repo":c.canonical_repo,"revision":c.revision,"phase":if c.repo_id.is_some(){"connected"}else if c.blocked{"blocked"}else if c.error.is_some(){"retrying"}else{"queued"},"attempts":c.attempts,"retry_at":c.retry_at,"error":c.error}));
-    serde_json::to_string_pretty(&json!({"ledger":ledger,"available":cfg!(feature="github-issues"),"automatic":cfg!(feature="github-issues") && settings.auto_link && source.is_none_or(|s| !s.opted_out),"repo":source.and_then(|s| s.repo.as_ref()),"connection":connection,"mirror_revisions":source.map(|s| &s.revisions),"mirror_errors":source.map(|s| &s.errors),"owner_nominated":read_document(&path)?.routes.contains_key(&ledger)})).map_err(|e| e.to_string())
+    serde_json::to_string_pretty(&json!({"ledger":ledger,"available":cfg!(feature="github-issues"),"automatic":cfg!(feature="github-issues") && settings.auto_link,"repo":source.and_then(|s| s.repo.as_ref()),"connection":connection,"mirror_revisions":source.map(|s| &s.revisions),"mirror_errors":source.map(|s| &s.errors),"owner_nominated":read_document(&path)?.routes.contains_key(&ledger)})).map_err(|e| e.to_string())
 }
 
 #[cfg(feature = "github-issues")]
@@ -309,7 +277,7 @@ pub(super) fn subscriptions(
     let state = read(routes)?;
     let mut wanted = Vec::new();
     for (ledger, source) in &state.ledgers {
-        if source.opted_out || !source.settings.auto_link {
+        if !source.settings.auto_link {
             continue;
         }
         let Some(key) = source.connection_key() else {
@@ -395,11 +363,7 @@ fn candidates(path: &Path) -> Result<Vec<(String, String, Settings)>, String> {
     let state = read(path)?;
     let now = chrono::Utc::now().timestamp();
     let mut wanted = BTreeMap::new();
-    for source in state
-        .ledgers
-        .values()
-        .filter(|s| !s.opted_out && s.settings.auto_link)
-    {
+    for source in state.ledgers.values().filter(|s| s.settings.auto_link) {
         let Some(key) = source.connection_key() else {
             continue;
         };
@@ -515,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_deduplicates_repo_and_preserves_opt_out_across_discovery() {
+    fn registry_deduplicates_repo_and_ignores_obsolete_opt_out() {
         let (dir, path, ledger, settings) = fixture();
         register(
             &path,
@@ -523,7 +487,6 @@ mod tests {
             dir.path(),
             Some("owner/repo".into()),
             &settings,
-            None,
         )
         .unwrap();
         let bytes = std::fs::read(location(&path)).unwrap();
@@ -533,7 +496,6 @@ mod tests {
             dir.path(),
             Some("owner/repo".into()),
             &settings,
-            None,
         )
         .unwrap();
         assert_eq!(std::fs::read(location(&path)).unwrap(), bytes);
@@ -544,35 +506,21 @@ mod tests {
             dir.path(),
             Some("owner/repo".into()),
             &settings,
-            None,
         )
         .unwrap();
         assert_eq!(read(&path).unwrap().connections.len(), 1);
-        register(
-            &path,
-            &ledger,
-            dir.path(),
-            Some("owner/repo".into()),
-            &settings,
-            Some(true),
-        )
-        .unwrap();
-        register(
-            &path,
-            &ledger,
-            dir.path(),
-            Some("owner/repo".into()),
-            &settings,
-            None,
-        )
-        .unwrap();
-        assert!(read(&path).unwrap().ledgers[&ledger].opted_out);
+        // An unreleased predecessor persisted opt-outs. They are no longer
+        // policy and must not suppress any issue from an already linked repo.
+        let mut legacy = serde_yaml_ng::to_value(read(&path).unwrap()).unwrap();
+        legacy["ledgers"][ledger.to_str().unwrap()]["opted_out"] = true.into();
+        std::fs::write(location(&path), serde_yaml_ng::to_string(&legacy).unwrap()).unwrap();
         let mut state = read(&path).unwrap();
         state.connections.values_mut().next().unwrap().repo_id = Some(42);
         write(&path, &state).unwrap();
         let sources = subscriptions(&path).unwrap();
-        assert_eq!(sources.len(), 1);
-        assert_eq!(sources[0].0, second);
+        assert_eq!(sources.len(), 2);
+        assert!(sources.iter().any(|source| source.0 == ledger));
+        assert!(sources.iter().any(|source| source.0 == second));
     }
 
     #[test]
@@ -657,7 +605,6 @@ mod tests {
             dir.path(),
             Some("owner/repo".into()),
             &settings,
-            None,
         )
         .unwrap();
         let mut connector = Connector::new(path.clone());
@@ -716,7 +663,7 @@ mod tests {
 
     #[cfg(feature = "github-issues")]
     #[tokio::test]
-    async fn opt_out_aborts_held_connect_and_permanent_errors_wait_for_rotation() {
+    async fn shutdown_aborts_held_connect_and_permanent_errors_wait_for_rotation() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (dir, path, ledger, mut settings) = fixture();
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -727,23 +674,13 @@ mod tests {
             dir.path(),
             Some("owner/repo".into()),
             &settings,
-            None,
         )
         .unwrap();
         let mut connector = Connector::new(path.clone());
         connector.refresh().await.unwrap();
         let (mut stream, _) = server.accept().await.unwrap();
         headers(&mut stream).await;
-        register(
-            &path,
-            &ledger,
-            dir.path(),
-            Some("owner/repo".into()),
-            &settings,
-            Some(true),
-        )
-        .unwrap();
-        connector.refresh().await.unwrap();
+        drop(connector);
         let mut byte = [0];
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(2), stream.read(&mut byte))
@@ -753,15 +690,7 @@ mod tests {
             0
         );
         assert!(subscriptions(&path).unwrap().is_empty());
-        register(
-            &path,
-            &ledger,
-            dir.path(),
-            Some("owner/repo".into()),
-            &settings,
-            Some(false),
-        )
-        .unwrap();
+        let mut connector = Connector::new(path.clone());
         connector.refresh().await.unwrap();
         let (mut stream, _) = server.accept().await.unwrap();
         headers(&mut stream).await;
@@ -777,7 +706,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_mirror_wins_and_keeps_following_when_automatic_linking_is_disabled() {
+    async fn manual_mirror_wins_and_keeps_following_source_revisions() {
         use tokio::io::AsyncWriteExt;
         let (dir, path, ledger, settings) = fixture();
         register(
@@ -786,7 +715,6 @@ mod tests {
             dir.path(),
             Some("owner/repo".into()),
             &settings,
-            None,
         )
         .unwrap();
         let mut state = read(&path).unwrap();
@@ -827,15 +755,6 @@ mod tests {
             assert!(request.starts_with("GET /v1/repos/42/issues"));
             if revision == 1 {
                 assert!(request.contains("wait_after=0"));
-                register(
-                    &path,
-                    &ledger,
-                    dir.path(),
-                    Some("owner/repo".into()),
-                    &settings,
-                    Some(true),
-                )
-                .unwrap();
                 workers.refresh().await.unwrap();
             }
             let body = format!(r#"{{"repo_id":42,"revision":{revision},"issues":[]}}"#);

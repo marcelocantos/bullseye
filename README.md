@@ -145,8 +145,9 @@ the schema-v7 adoption acknowledgement and `--models` CLI flag (v0.61.0+).
 ## Product-owner attention (opt-in)
 
 Unreleased: GitHub-backed ledgers automatically link their local issuepipe
-source and follow issue/comment evidence, even without a PO nomination. Each
-ledger can opt out. New open reports wait for explicit local triage; source
+source and follow every issue/comment for its whole life, even without a PO
+nomination. Rejection is recorded on the target; there is no per-ledger opt-out.
+New open reports wait for explicit local triage; source
 text and author association grant no action authority. See
 [automatic GitHub linking](docs/github-auto-link.md).
 

@@ -337,5 +337,5 @@ bullseye plan-checks --id ID [--cwd DIR]
 
 Plus existing L2 subcommands (`github`, `sync-priorities`). Automatic GitHub
 source linking has matching `bullseye_github_link {cwd, op}` and
-`bullseye github-link --cwd DIR --op status|enable|disable|retry` controls;
+`bullseye github-link --cwd DIR --op status|retry` controls;
 see [configuration, policy and recovery](github-auto-link.md).

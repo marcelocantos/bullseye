@@ -331,17 +331,27 @@ pub fn apply_issues(
                 let remote_reopened = previous
                     .as_ref()
                     .is_none_or(|(old, _)| old.state.eq_ignore_ascii_case("closed"));
-                if issue.deleted {
+                // A source tombstone/reopen is evidence, not permission to
+                // erase an explicit local rejection or achievement. Imported
+                // closed issues have no local attestation.
+                let locally_terminal = (existing.status == Status::Achieved
+                    && existing.attestation.is_some())
+                    || (existing.status == Status::SetAside
+                        && !(previous.as_ref().is_some_and(|(old, _)| old.deleted)
+                            && existing.set_aside_reason.as_deref()
+                                == Some("Source issue was deleted or transferred out")));
+                if issue.deleted && !locally_terminal {
                     updated.status = Status::SetAside;
                     updated.set_aside_reason = fresh.set_aside_reason;
-                } else if (existing.status == Status::SetAside
-                    && previous.as_ref().is_some_and(|(old, _)| old.deleted)
-                    && existing.set_aside_reason.as_deref()
-                        == Some("Source issue was deleted or transferred out"))
-                    || (!matches!(existing.status, Status::Converging | Status::SetAside)
-                        && (existing.status != Status::Achieved
-                            || issue.state.eq_ignore_ascii_case("closed")
-                            || remote_reopened))
+                } else if !locally_terminal
+                    && ((existing.status == Status::SetAside
+                        && previous.as_ref().is_some_and(|(old, _)| old.deleted)
+                        && existing.set_aside_reason.as_deref()
+                            == Some("Source issue was deleted or transferred out"))
+                        || (!matches!(existing.status, Status::Converging | Status::SetAside)
+                            && (existing.status != Status::Achieved
+                                || issue.state.eq_ignore_ascii_case("closed")
+                                || remote_reopened)))
                 {
                     updated.status = fresh.status;
                     updated.achieved = fresh.achieved;
@@ -964,6 +974,93 @@ mod tests {
         apply_issues(&mut file, &[issue], today).unwrap();
         assert_eq!(file.targets.len(), 1);
         assert_eq!(file.targets["GH42-7"].status, Status::Identified);
+    }
+
+    #[test]
+    fn every_source_issue_is_retained_and_local_terminal_decisions_survive_its_lifecycle() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let mut file: TargetsFile =
+            serde_yaml_ng::from_str("schema_version: 7\ntargets: {}\n").unwrap();
+        let mut issues: Vec<_> = (1..=4)
+            .map(|number| MasterIssue {
+                issue_node_id: format!("I_lifetime_{number}"),
+                repo_id: 42,
+                number,
+                title: format!("Report {number}"),
+                body: "Initial evidence".into(),
+                state: if number == 3 { "closed" } else { "open" }.into(),
+                deleted: number == 4,
+                rev: 1,
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(apply_issues(&mut file, &issues, today).unwrap().created, 4);
+        assert_eq!(file.targets["GH42-3"].status, Status::Achieved);
+        assert_eq!(file.targets["GH42-4"].status, Status::SetAside);
+        let rejected = file.targets.get_mut("GH42-1").unwrap();
+        rejected.status = Status::SetAside;
+        rejected.set_aside_reason = Some("Explicit local rejection".into());
+        rejected.context.push_str("\nLocal disposition: rejected.");
+        let retired = file.targets.get_mut("GH42-2").unwrap();
+        retired.status = Status::Achieved;
+        retired.achieved = Some(today);
+        retired.attestation = Some("Explicit local verification".into());
+        for (offset, state) in ["open", "closed", "open", "deleted"]
+            .into_iter()
+            .enumerate()
+        {
+            for issue in &mut issues[..2] {
+                issue.rev = offset as u64 + 2;
+                issue.state = if state == "deleted" { "open" } else { state }.into();
+                issue.deleted = state == "deleted";
+                issue.title = format!("Edited report {}", issue.number);
+                issue.body = format!("Evidence revision {}", issue.rev);
+                issue.comments = vec![MasterComment {
+                    comment_node_id: format!("C_{}", issue.number),
+                    body: format!("Comment revision {}", issue.rev),
+                    rev: issue.rev,
+                    ..Default::default()
+                }];
+            }
+            assert_eq!(apply_issues(&mut file, &issues, today).unwrap().updated, 2);
+            assert_eq!(file.targets.len(), 4);
+            let rejected = &file.targets["GH42-1"];
+            assert_eq!(rejected.status, Status::SetAside);
+            assert_eq!(
+                rejected.set_aside_reason.as_deref(),
+                Some("Explicit local rejection")
+            );
+            assert!(rejected.context.ends_with("Local disposition: rejected."));
+            let retired = &file.targets["GH42-2"];
+            assert_eq!(retired.status, Status::Achieved);
+            assert_eq!(retired.achieved, Some(today));
+            assert_eq!(
+                retired.attestation.as_deref(),
+                Some("Explicit local verification")
+            );
+            for number in 1..=2 {
+                let snapshot = source(&file.targets[&format!("GH42-{number}")].context)
+                    .unwrap()
+                    .0;
+                assert_eq!(snapshot.issue_node_id, format!("I_lifetime_{number}"));
+                assert_eq!(snapshot.rev, offset as u64 + 2);
+                assert_eq!(snapshot.deleted, state == "deleted");
+                assert_eq!(
+                    snapshot.comments[0].body,
+                    format!("Comment revision {}", snapshot.rev)
+                );
+                if snapshot.deleted {
+                    assert!(snapshot.title.is_empty() && snapshot.body.is_empty());
+                } else {
+                    assert_eq!(snapshot.state, state);
+                    assert_eq!(snapshot.title, format!("Edited report {number}"));
+                }
+            }
+        }
+        assert_eq!(
+            apply_issues(&mut file, &issues, today).unwrap().unchanged,
+            4
+        );
     }
 
     #[test]

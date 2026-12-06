@@ -43,9 +43,10 @@ impl Source {
         else {
             return None;
         };
-        state.ledgers.get(ledger).filter(|s| {
-            !s.opted_out && s.generation == *generation && s.connection_key().as_ref() == Some(key)
-        })
+        state
+            .ledgers
+            .get(ledger)
+            .filter(|s| s.generation == *generation && s.connection_key().as_ref() == Some(key))
     }
 }
 

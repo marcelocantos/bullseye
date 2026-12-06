@@ -193,13 +193,17 @@ def main():
             assert "error" not in result, result
             return result["result"]
 
-        def mcp_link(op):
+        def mcp_link(op, expect_error=False):
             nonlocal initialized
             if not initialized:
                 rpc("initialize", {"protocolVersion":"2025-11-25", "capabilities":{}, "clientInfo":{"name":"auto-link-journey", "version":"1"}})
                 rpc("notifications/initialized", {}, notification=True)
                 initialized = True
             result = rpc("tools/call", {"name":"bullseye_github_link", "arguments":{"cwd":str(repo), "op":op}})
+            if expect_error:
+                assert result.get("isError"), result
+                assert "status or retry" in result["content"][0]["text"], result
+                return None
             assert not result.get("isError"), result
             return json.loads(result["content"][0]["text"])
 
@@ -295,47 +299,66 @@ def main():
             assert cli("attention") is None, "automatic mirroring nominated an owner"
             assert linked["connection"]["attempts"] == 1
             stop()
+            # A previous unreleased implementation persisted per-ledger opt-outs.
+            # The new policy must follow even that ledger after restart.
+            registry = root / "data/attention/github-links.yaml"
+            text = registry.read_text()
+            assert "    repo:" in text
+            registry.write_text(text.replace("    repo:", "    opted_out: true\n    repo:", 1))
             if provider:
                 provider.held.clear()
                 provider.cancelled.clear()
+                provider.issue["title"] = "New evidence after restart"
+                provider.issue["rev"] = 2
+                provider.issue["comments"][0]["body"] = "Edited comment after restart"
+                provider.issue["comments"][0]["rev"] = 2
+                provider.revision = 2
             start()
             wait(ready, "restart unavailable")
             cli("open", json_result=False)
             assert status()["connection"]["attempts"] == 1
+            assert mcp_link("status")["automatic"]
+            for removed in ["disable", "enable"]:
+                mcp_link(removed, expect_error=True)
+                result = subprocess.run([str(binary), "--config", str(config), "github-link", "--cwd", str(repo), "--op", removed], env=env, capture_output=True, text=True, timeout=15)
+                assert result.returncode != 0 and "status or retry" in result.stderr
+            assert mcp_link("retry")["automatic"]
             if provider:
-                wait(provider.held.is_set, "durable source cursor was not long-polled")
-            assert not mcp_link("disable")["automatic"]
-            assert not status()["automatic"]
-            if provider:
-                wait(provider.cancelled.is_set, "opt-out did not cancel the held source")
-                provider.issue["title"] = "New evidence after opt-out"
-                provider.issue["rev"] = 2
-                provider.revision = 2
-            saved = ledger.read_bytes()
-            stop()
-            start()
-            wait(ready, "opt-out restart unavailable")
-            cli("open", json_result=False)
-            assert not status()["automatic"]
-            assert ledger.read_bytes() == saved
-            assert status()["connection"]["attempts"] == 1
-            assert mcp_link("enable")["automatic"]
-            assert status()["automatic"]
-            if provider:
-                wait(lambda: (status().get("mirror_revisions") or {}).get(str(repo_id)) == 2, "re-enable missed later evidence")
-                assert "New evidence after opt-out" in ledger.read_text()
-                assert cli("query", "--view", "target", "--format", "json", "--id", "GH4242-7")["target"].get("postpone_predicate") is None
+                wait(lambda: (status().get("mirror_revisions") or {}).get(str(repo_id)) == 2, "obsolete opt-out suppressed later evidence")
+                assert "New evidence after restart" in ledger.read_text()
+                assert "Edited comment after restart" in ledger.read_text()
+                target = cli("query", "--view", "target", "--format", "json", "--id", "GH4242-7")["target"]
+                assert target.get("postpone_predicate") is None
+                for revision, state in [(3, "closed"), (4, "open")]:
+                    provider.issue["state"] = state
+                    provider.issue["rev"] = revision
+                    provider.revision = revision
+                    wait(lambda: (status().get("mirror_revisions") or {}).get(str(repo_id)) == revision, "source lifecycle did not synchronize")
+                    target = cli("query", "--view", "target", "--format", "json", "--id", "GH4242-7")["target"]
+                    assert target["status"] == ("achieved" if state == "closed" else "identified")
+                cli("commit", "--op", "defer", "--id", "GH4242-7", "--reason", "Explicit local rejection", json_result=False)
+                provider.issue["deleted"] = True
+                provider.issue["title"] = "Sensitive deleted title"
+                provider.issue["body"] = "Sensitive deleted body"
+                provider.issue["rev"] = 5
+                provider.revision = 5
+                wait(lambda: (status().get("mirror_revisions") or {}).get(str(repo_id)) == 5, "deletion tombstone was not synchronized")
+                target = cli("query", "--view", "target", "--format", "json", "--id", "GH4242-7")["target"]
+                assert target["status"] == "set_aside"
+                assert target["set_aside_reason"] == "Explicit local rejection"
+                assert "I_auto_report" in target["context"] and '"deleted": true' in target["context"]
+                assert "Sensitive deleted" not in target["context"]
                 assert provider.connects == 1
                 external = root / "external"
                 checkout(external, github)
                 cli("open", "--location", "external", cwd=external, json_result=False)
                 found = status(external)
-                wait(lambda: (status(external).get("mirror_revisions") or {}).get(str(repo_id)) == 2, "external ledger did not automatically follow")
+                wait(lambda: (status(external).get("mirror_revisions") or {}).get(str(repo_id)) == 5, "external ledger did not automatically follow")
                 assert "I_auto_report" in Path(found["ledger"]).read_text()
                 assert provider.connects == 1, "same repo connected twice"
-            checks=["default automatic discovery", "full issue/comment baseline", "no PO required", "one durable connect across restart", "durable opt-out", "re-enable"]
+            checks=["default automatic discovery", "full issue/comment baseline", "no PO required", "one durable connect across restart", "obsolete opt-out ignored", "MCP/CLI refuse per-ledger opt-out"]
             if provider:
-                checks.extend(["held-request cancellation", "clock while connect held", "later evidence catch-up", "external ledger shares repo connection"])
+                checks.extend(["clock while connect held", "later evidence catch-up", "close/reopen/tombstone remain one target", "local rejection preserved", "external ledger shares repo connection"])
             print(json.dumps({"result": "passed", "backend": "live issuepipe/GitHub" if options.real else "controlled local provider", "repo_id": repo_id,
                               "source_targets": sorted(expected), "checks": checks}), flush=True)
         except Exception:

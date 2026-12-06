@@ -34,8 +34,9 @@ identical retry is a no-op. Ordinary context, status and tag edits remain
 observable intent, so do not use them solely to acknowledge the report.
 Unreleased: discovering a GitHub-backed ledger automatically connects its local
 issuepipe source, independently of PO nomination. `bullseye_github_link` /
-`bullseye github-link` expose status, enable, disable (per-ledger opt-out) and
-retry. Imported open reports wait for explicit local triage; author provenance
+`bullseye github-link` expose status and retry. Every linked issue remains a
+target through its whole lifecycle; rejection or retirement is recorded on the
+target, never an intake filter or per-ledger opt-out. Imported open reports wait for explicit local triage; author provenance
 never grants action authority. See [automatic linking](github-auto-link.md).
 See [owner attention](owner-attention.md) for setup, revisioned issue comments,
 catch-up, retry and deduplication guarantees.
