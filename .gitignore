@@ -4,6 +4,7 @@
 *.orig
 .idea/
 .vscode/
+.vera/
 
 # Claude Code per-project local state (settings, scheduled tasks, worktrees, etc.)
 .claude/

@@ -126,6 +126,14 @@ fn dispatch(tool: TargetTools) -> ToolResult {
     match tool {
         // Core surface (🎯T45)
         TargetTools::OpenTool(t) => handle_open(t),
+        TargetTools::AttentionTool(t) => match crate::attention::request(
+            &t.cwd,
+            t.op.as_deref().unwrap_or("status"),
+            t.config.as_deref(),
+        ) {
+            Ok(text) => text_result(text),
+            Err(error) => Err(tool_err(error)),
+        },
         TargetTools::QueryTool(t) => handle_query(t),
         TargetTools::CommitTool(t) => handle_commit(t),
         TargetTools::ApplyTool(t) => handle_apply(t),

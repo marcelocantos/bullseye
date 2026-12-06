@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod apply;
+pub mod attention;
 pub mod bounded;
 pub mod cache;
 pub mod call_scope;

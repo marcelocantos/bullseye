@@ -1570,6 +1570,7 @@ mod tests {
                     labels_json: r#"["bug"]"#.into(),
                     html_url: "https://github.com/o/r/issues/7".into(),
                     updated_at: "2026-06-21T00:00:07Z".into(),
+                    ..Default::default()
                 }])
             }
         }

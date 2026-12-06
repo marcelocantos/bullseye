@@ -1102,6 +1102,19 @@ pub struct ApplyTool {
     pub reason: Option<String>,
 }
 
+#[mcp_tool(
+    name = "bullseye_attention",
+    description = "Nominate a ledger's product-owner attention route. op=status (default), configure (config is YAML/JSON with owner_thread, webhook_file, optional due_soon_days, min_interval_secs, check_ins and mirror), or disable. Routes, observations and outbox are private local configuration, never ledger edits. Delivery is informational and grants no shipping authority."
+)]
+#[derive(Debug, serde::Deserialize, serde::Serialize, JsonSchema)]
+pub struct AttentionTool {
+    pub cwd: String,
+    #[serde(default)]
+    pub op: Option<String>,
+    #[serde(default)]
+    pub config: Option<String>,
+}
+
 tool_box!(
     TargetTools,
     [
@@ -1111,6 +1124,7 @@ tool_box!(
         CommitTool,
         ApplyTool,
         PlanChecksTool,
+        AttentionTool,
         // Compatibility shims
         ListTool,
         GetTool,
