@@ -2,7 +2,8 @@
 
 ## Isolated live T3 journey — 2026-12-06
 
-`make test-owner-attention` passed as detached cv job 66. It ran a real tree
+`make test-owner-attention` passed as detached cv jobs 66 and 70. The latter
+checked the final listener-ownership startup path. It ran a real tree
 daemon on a free loopback port with private, disposable data and delivered to
 the bound isolated T3 receiver thread `mcp:c83a0d0d-771d-425f-9788-91277f72d189`.
 The receiver wrote JSON receipts from real agent turns, rather than treating
@@ -12,6 +13,12 @@ HTTP acceptance as proof of a wake:
 - Clock-only target check-in: `bullseye-c08216a61a3b362d5dfbe5812bc87711e116029e3f928c622064c65877100a99`.
 - Replayed receiver key, daemon restart and formatting/last_evaluated edit:
   no extra delivery or receipt for that ledger.
+
+Final-path event IDs (job 70): external
+`bullseye-0b7d5f05004b30f8fdcd4c1423850ffd5aa5aa2fb69af0090323c9dd787916af`,
+clock-only `bullseye-91c5fcb749077850e806d2266e32f4821c2ca3a5391e095dcaa8c5727c182cc1`.
+The complete local gate (`make gate-checks`) passed as cv job 69: license
+closure, fmt, clippy, isolated full test suite and every declared ledger check.
 
 Calendar unit tests inject dates and elapsed seconds to cover due-soon → due,
 overdue suppression, elapsed postponement with an opaque predicate and missed
