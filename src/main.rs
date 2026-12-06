@@ -1415,7 +1415,10 @@ async fn serve_http(addr: &str, t3_plugin: bool) -> SdkResult<()> {
     tokio::pin!(serving);
     let attention_worker = tokio::select! {
         result = &mut serving => return result,
-        _ = listener.listening() => bullseye::attention::spawn(),
+        ready = listener.listening() => {
+            if ready.is_none() { return serving.await; }
+            bullseye::attention::spawn()
+        },
     };
     // Background writers start only after this process owns the listener.
     #[cfg(feature = "github-issues")]
