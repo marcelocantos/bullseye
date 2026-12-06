@@ -20,6 +20,7 @@ const UNKNOWN: &str = "unknown";
 /// Run the binary and return stdout+stderr, asserting a clean exit.
 fn run(args: &[&str]) -> String {
     let out = Command::new(BIN)
+        .env("BULLSEYE_GITHUB_AUTO_LINK", "0")
         .arg("--no-config")
         .args(args)
         .output()

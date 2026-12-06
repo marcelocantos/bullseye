@@ -13,7 +13,7 @@ import tempfile
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="bullseye-test-leaks-") as directory:
         root = Path(directory)
-        env = dict(os.environ, BULLSEYE_DATA_DIR=str(root))
+        env = dict(os.environ, BULLSEYE_DATA_DIR=str(root), BULLSEYE_GITHUB_AUTO_LINK="0")
         result = subprocess.run(["cargo", "test", "--workspace", *sys.argv[1:]], env=env)
         leaked = sorted(str(path.relative_to(root)) for path in root.rglob("*"))
         if leaked:

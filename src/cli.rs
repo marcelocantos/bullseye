@@ -107,6 +107,7 @@ const fn alias(tool: &'static str, subcommand: &'static str) -> ToolRoute {
 /// `tests/cli_parity_test.rs`. Naming a subcommand here that the binary
 /// does not accept fails the same test.
 pub const CLI_ROUTES: &[ToolRoute] = &[
+    direct("bullseye_github_link", "github-link"),
     direct("bullseye_attention", "attention"),
     // Core (🎯T45) — one subcommand each.
     direct("bullseye_open", "open"),

@@ -182,6 +182,39 @@ async fn main() -> SdkResult<()> {
             }
             "open" => cli_exit(cli_open(&rest[1..])),
             "query" => cli_exit(cli_query(&rest[1..])),
+            "github-link" => {
+                let args = &rest[1..];
+                if has_flag(args, "--help") {
+                    println!(
+                        "bullseye github-link [--cwd DIR] [--op status|enable|disable|retry]\nAutomatic GitHub linking follows the ledger's origin. disable opts this ledger out; manual mirrors remain explicit. See docs/github-auto-link.md."
+                    );
+                    process::exit(0);
+                }
+                if let Err(error) = reject_unknown_flags(
+                    args,
+                    &[("--cwd", true), ("--op", true), ("--help", false)],
+                    "github-link",
+                ) {
+                    eprintln!("{error}");
+                    process::exit(1);
+                }
+                let mut i = 0;
+                while i < args.len() {
+                    let flag = args[i].split('=').next().unwrap();
+                    if !["--cwd", "--op"].contains(&flag)
+                        || flag_value(&args[i..], flag)
+                            .is_none_or(|v| v.is_empty() || v.starts_with("--"))
+                    {
+                        eprintln!("github-link: unexpected or incomplete argument {}", args[i]);
+                        process::exit(1);
+                    }
+                    i += if args[i].contains('=') { 1 } else { 2 };
+                }
+                cli_exit(bullseye::attention::link::request(
+                    &default_cwd(args),
+                    &flag_value(args, "--op").unwrap_or_else(|| "status".into()),
+                ));
+            }
             "attention" => {
                 let args = &rest[1..];
                 if let Err(error) = reject_unknown_flags(
@@ -365,6 +398,13 @@ fn print_help() {
         "    Default config: $XDG_CONFIG_HOME/bullseye/config.yaml or ~/.config/bullseye/config.yaml"
     );
     println!("    Precedence: defaults < config file < environment < command line");
+    println!("    bullseye github-link [--cwd DIR] [--op status|enable|disable|retry]");
+    println!(
+        "                               GitHub origins link automatically; disable opts out this ledger."
+    );
+    println!(
+        "    --[no-]github-auto-link, --issuepipe-url URL, --issuepipe-token-file PATH override github settings."
+    );
     println!("    bullseye serve [startup overrides] [--print-addr]");
     println!("                               Start the HTTP MCP server (default 127.0.0.1:18743,");
     println!("                               endpoint /mcp; env BULLSEYE_ADDR). --t3-plugin or");

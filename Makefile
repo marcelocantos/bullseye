@@ -28,6 +28,7 @@
 gate:
 	@scripts/gate-attest.sh $(MAKE) --no-print-directory gate-checks
 
+gate-checks: export BULLSEYE_GITHUB_AUTO_LINK = 0
 gate-checks:
 	@uv run --script scripts/bundle-licenses.py --check
 	@log=$$(mktemp); \
@@ -77,6 +78,10 @@ test-owner-attention: build
 
 test-owner-attention-source: build
 	uv run --script scripts/owner-attention-journey.py --source
+
+# Real local issuepipe and GitHub; existing CV source, no new public reports.
+test-github-auto-link: build
+	uv run --script scripts/github-auto-link-journey.py --real
 
 # TLC on the in-repo Convergence instance (faithful green + three mutants).
 # Wired into `bullseye` (the standing invariant), not into `gate` / `check`.

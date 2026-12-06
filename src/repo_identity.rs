@@ -42,32 +42,103 @@ impl RepoIdentity {
     }
 }
 
-type IdentityCache = HashMap<PathBuf, (Instant, Option<RepoIdentity>)>;
+type LinkCache = HashMap<PathBuf, (Instant, (String, Option<RepoIdentity>))>;
+static LINK_CACHE: Mutex<Option<LinkCache>> = Mutex::new(None);
+const MAX_IDENTITY_PARENTS: usize = 64;
+const MAX_GIT_POINTER_BYTES: u64 = 4096;
 
-static CACHE: Mutex<Option<IdentityCache>> = Mutex::new(None);
+fn git_pointer(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_GIT_POINTER_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_GIT_POINTER_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() as u64 <= MAX_GIT_POINTER_BYTES).then_some(text)
+}
 
-/// Identity of the checkout containing `dir`, or `None` when `dir` is
-/// not in a git work tree, has no `origin`, or the URL does not parse.
-///
-/// Memoised per directory for [`cache::ttl`]: discovery runs on every
-/// tool call and this costs two git subprocesses. The TTL also bounds
-/// how long a remote change goes unnoticed.
+/// Linking must notice ordinary origin edits immediately without running git
+/// on every sidebar poll. Watch repository/worktree config stamps; TTL also
+/// refreshes unusual git include/env arrangements not represented by these files.
 pub fn identify(dir: &Path) -> Option<RepoIdentity> {
-    let key = dir.to_path_buf();
-    {
-        let guard = CACHE.lock().expect("repo identity cache poisoned");
-        if let Some((stamped, hit)) = guard.as_ref().and_then(|m| m.get(&key))
-            && !cache::expired(*stamped)
-        {
-            return hit.clone();
+    let mut files = Vec::new();
+    let mut parent = dir.to_path_buf();
+    for _ in 0..MAX_IDENTITY_PARENTS {
+        let marker = parent.join(".git");
+        files.push(marker.clone());
+        if marker.exists() {
+            let gitdir = if marker.is_dir() {
+                marker
+            } else {
+                let text = git_pointer(&marker)?;
+                let path = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+                if path.is_absolute() {
+                    path
+                } else {
+                    parent.join(path)
+                }
+            };
+            files.extend([
+                gitdir.join("config"),
+                gitdir.join("config.worktree"),
+                gitdir.join("commondir"),
+            ]);
+            if let Some(common) = git_pointer(&gitdir.join("commondir")) {
+                let path = PathBuf::from(common.trim());
+                files.push(if path.is_absolute() {
+                    path.join("config")
+                } else {
+                    gitdir.join(path).join("config")
+                });
+            }
+            break;
+        }
+        if !parent.pop() {
+            break;
         }
     }
-    let found = identify_uncached(dir);
-    let mut guard = CACHE.lock().expect("repo identity cache poisoned");
+    if let Some(home) = std::env::var_os("HOME") {
+        files.push(PathBuf::from(home).join(".gitconfig"));
+    }
+    if let Some(root) = std::env::var_os("XDG_CONFIG_HOME") {
+        files.push(PathBuf::from(root).join("git/config"));
+    }
+    let stamp = files
+        .iter()
+        .map(|path| {
+            let metadata = std::fs::metadata(path).ok();
+            format!(
+                "{}:{:?}:{:?}",
+                path.display(),
+                metadata
+                    .as_ref()
+                    .filter(|m| !m.is_dir())
+                    .and_then(|m| m.modified().ok()),
+                metadata.as_ref().map(|m| m.len())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    {
+        let guard = LINK_CACHE.lock().expect("link identity cache poisoned");
+        if let Some((at, (old, identity))) = guard.as_ref().and_then(|m| m.get(dir))
+            && old == &stamp
+            && !cache::expired(*at)
+        {
+            return identity.clone();
+        }
+    }
+    let identity = identify_uncached(dir);
+    let mut guard = LINK_CACHE.lock().expect("link identity cache poisoned");
     let map = guard.get_or_insert_with(HashMap::new);
     cache::sweep(map);
-    map.insert(key, (Instant::now(), found.clone()));
-    found
+    map.insert(dir.into(), (Instant::now(), (stamp, identity.clone())));
+    identity
 }
 
 fn identify_uncached(dir: &Path) -> Option<RepoIdentity> {
@@ -162,6 +233,49 @@ fn split_remote(url: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_discovery_and_linking_change_identity_together_when_origin_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("checkout");
+        std::fs::create_dir(&cwd).unwrap();
+        crate::config::set_external_root_override(Some(dir.path().join("data")));
+        for args in [
+            vec!["init", "-q"],
+            vec!["remote", "add", "origin", "git@github.com:owner/old.git"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&cwd)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        let old = crate::store::create_at(&cwd, crate::config::Location::External, "Old").unwrap();
+        assert_eq!(crate::store::discover_anywhere_readonly(&cwd).unwrap(), old);
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "remote",
+                    "set-url",
+                    "origin",
+                    "git@github.com:owner/new.git"
+                ])
+                .current_dir(&cwd)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let new = crate::store::create_at(&cwd, crate::config::Location::External, "New").unwrap();
+        assert_ne!(old, new);
+        assert_eq!(crate::store::discover_anywhere_readonly(&cwd).unwrap(), new);
+        assert_eq!(identify(&cwd).unwrap().key(), "github.com/owner/new");
+        crate::config::set_external_root_override(None);
+    }
 
     fn segs(url: &str) -> Option<String> {
         remote_segments(url).map(|s| s.join("/").to_ascii_lowercase())

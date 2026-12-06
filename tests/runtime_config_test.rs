@@ -16,6 +16,7 @@ const DEADLINE: Duration = Duration::from_secs(15);
 
 fn command(home: &Path) -> Command {
     let mut cmd = Command::new(BIN);
+    cmd.env("BULLSEYE_GITHUB_AUTO_LINK", "0");
     for key in [
         "BULLSEYE_CONFIG",
         "BULLSEYE_ADDR",

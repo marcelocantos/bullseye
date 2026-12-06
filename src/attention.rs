@@ -18,12 +18,14 @@ use sha2::{Digest, Sha256};
 use crate::{config, schema::TargetsFile, store};
 
 mod disposition;
+pub mod link;
 #[cfg(feature = "github-issues")]
 mod source;
 
 const SCAN_SECONDS: u64 = 2;
 const NETWORK_SECONDS: u64 = 5;
 const MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CREDENTIAL_BYTES: u64 = 16 * 1024;
 const MAX_ROUTES: usize = 64;
 const MAX_MIRROR_WORKERS: usize = 64;
 const MAX_EVENT_REASONS: usize = 200;
@@ -216,7 +218,7 @@ fn read_document(path: &Path) -> Result<Document, String> {
     }
 }
 
-fn save(path: &Path, document: &Document) -> Result<(), String> {
+fn save(path: &Path, document: &impl Serialize) -> Result<(), String> {
     let parent = path.parent().ok_or("attention state has no parent")?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     tmp.write_all(
@@ -241,7 +243,11 @@ fn lock(path: &Path) -> Result<std::fs::File, String> {
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| e.to_string())?;
     }
-    store::acquire_lock_file(parent.join("routes.lock")).map_err(|e| e.to_string())
+    let name = path
+        .file_stem()
+        .ok_or("state file has no name")?
+        .to_string_lossy();
+    store::acquire_lock_file(parent.join(format!("{name}.lock"))).map_err(|e| e.to_string())
 }
 
 fn load_ledger(path: &Path) -> Result<TargetsFile, String> {
@@ -444,22 +450,27 @@ fn observe(watch: &mut Watch, file: &TargetsFile, now: i64, today: NaiveDate) {
 }
 
 fn secure_text(path: &Path) -> Result<String, String> {
+    let metadata = std::fs::metadata(path).map_err(|_| "cannot read attention credential file")?;
+    if !metadata.is_file() || metadata.len() > MAX_CREDENTIAL_BYTES {
+        return Err("credential must be a regular file of at most16KiB".into());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if std::fs::metadata(path)
-            .map_err(|_| "cannot read attention credential file")?
-            .permissions()
-            .mode()
-            & 0o077
-            != 0
-        {
+        if metadata.permissions().mode() & 0o077 != 0 {
             return Err("attention credential file must be private (0600)".into());
         }
     }
-    std::fs::read_to_string(path)
-        .map(|s| s.trim().to_string())
-        .map_err(|_| "cannot read attention credential file".into())
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .map_err(|_| "cannot read attention credential file")?
+        .take(MAX_CREDENTIAL_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| "cannot read attention credential file")?;
+    if text.len() as u64 > MAX_CREDENTIAL_BYTES || text.trim().is_empty() {
+        return Err("credential file is empty or exceeds16KiB".into());
+    }
+    Ok(text.trim().into())
 }
 
 #[cfg(feature = "github-issues")]
@@ -739,10 +750,16 @@ pub fn spawn() -> tokio::task::JoinHandle<()> {
         let changed = std::sync::Arc::new(tokio::sync::Notify::new());
         #[cfg(feature = "github-issues")]
         let mut sources = source::Workers::new(path.clone(), changed.clone());
+        #[cfg(feature = "github-issues")]
+        let mut links = link::Connector::new(path.clone());
         let mut interval = tokio::time::interval(Duration::from_secs(SCAN_SECONDS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! { _ = interval.tick() => {}, _ = changed.notified() => {} }
+            #[cfg(feature = "github-issues")]
+            if let Err(error) = links.refresh().await {
+                eprintln!("GitHub linking: {error}");
+            }
             #[cfg(feature = "github-issues")]
             if let Err(error) = sources.refresh().await {
                 eprintln!("attention source: {error}");
