@@ -162,7 +162,9 @@ pub fn completions(cwd: &Path, query: &str) -> Result<Vec<Value>, String> {
         })
         .collect();
     matches.sort_by(|(a, ra), (b, rb)| {
-        (ra.0, !ra.1, t3_panels::id_key(a)).cmp(&(rb.0, !rb.1, t3_panels::id_key(b)))
+        ra.0.cmp(&rb.0)
+            .then_with(|| (!ra.1).cmp(&!rb.1))
+            .then_with(|| t3_panels::cmp_ids(a, b))
     });
     Ok(matches
         .into_iter()

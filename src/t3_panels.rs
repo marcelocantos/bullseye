@@ -20,6 +20,7 @@
 //! with only a predicate ([`PARK_PREDICATE`]), *abandon* is set_aside
 //! with a reason, and *reopen* returns a set-aside target to identified.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -147,25 +148,83 @@ impl EnvFilter {
     }
 }
 
-/// Natural ordering key: `T2` before `T10`, `T1` before `T1.1`.
-pub(crate) fn id_key(id: &str) -> Vec<u64> {
-    let mut runs = Vec::new();
-    let mut current: Option<u64> = None;
-    for c in id.chars() {
-        match (c.to_digit(10), current) {
-            (Some(d), Some(n)) => {
-                current = Some(n.saturating_mul(10).saturating_add(u64::from(d)));
-            }
-            (Some(d), None) => current = Some(u64::from(d)),
-            (None, Some(n)) => {
-                runs.push(n);
-                current = None;
-            }
-            (None, None) => {}
+/// One run of a target id: a digit sequence, or the text between them.
+enum IdSeg<'a> {
+    Num(&'a str),
+    Text(&'a str),
+}
+
+impl IdSeg<'_> {
+    fn as_str(&self) -> &str {
+        match self {
+            IdSeg::Num(s) | IdSeg::Text(s) => s,
         }
     }
-    runs.extend(current);
-    runs
+}
+
+/// The next run of `s`, and what follows it.
+fn next_seg(s: &str) -> Option<(IdSeg<'_>, &str)> {
+    let mut chars = s.chars();
+    let first = chars.next()?;
+    let numeric = first.is_ascii_digit();
+    let mut end = first.len_utf8();
+    for c in chars {
+        if c.is_ascii_digit() != numeric {
+            break;
+        }
+        end += c.len_utf8();
+    }
+    let (head, tail) = s.split_at(end);
+    let seg = if numeric {
+        IdSeg::Num(head)
+    } else {
+        IdSeg::Text(head)
+    };
+    Some((seg, tail))
+}
+
+/// Digit runs as integers, so `10` follows `9` however long either is.
+fn cmp_num(a: &str, b: &str) -> Ordering {
+    let a = a.trim_start_matches('0');
+    let b = b.trim_start_matches('0');
+    let a = if a.is_empty() { "0" } else { a };
+    let b = if b.is_empty() { "0" } else { b };
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+/// Order target ids by segments.
+///
+/// `T2` before `T10`, `T2.2` before `T2.9` before `T2.10`, and `T2`
+/// before `T2.1`. A segment that is not a number compares as text, and
+/// only that segment does. Identical numeric segments keep the written
+/// spelling (`T02` before `T2`) as a last resort.
+pub(crate) fn cmp_ids(a: &str, b: &str) -> Ordering {
+    let (orig_a, orig_b) = (a, b);
+    let (mut rest_a, mut rest_b) = (a, b);
+    loop {
+        match (next_seg(rest_a), next_seg(rest_b)) {
+            (None, None) => return orig_a.cmp(orig_b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some((IdSeg::Num(x), tail_a)), Some((IdSeg::Num(y), tail_b))) => {
+                let ord = cmp_num(x, y);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                rest_a = tail_a;
+                rest_b = tail_b;
+            }
+            (Some((IdSeg::Text(x), tail_a)), Some((IdSeg::Text(y), tail_b))) => {
+                let ord = x.cmp(y);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                rest_a = tail_a;
+                rest_b = tail_b;
+            }
+            (Some((left, _)), Some((right, _))) => return left.as_str().cmp(right.as_str()),
+        }
+    }
 }
 
 /// Multi-line ledger prose, bounded: newlines survive, other control
@@ -387,7 +446,15 @@ pub(crate) fn rows_for(file: &TargetsFile, filter: PanelFilter, today: NaiveDate
     match filter {
         PanelFilter::Frontier => {
             let ready = frontier_tolerant(file).targets;
-            rank_frontier(file, &ready)
+            let mut ranked = rank_frontier(file, &ready);
+            // Fanout still groups the frontier. Ids inside a fanout
+            // compare as numeric segments, not as strings.
+            ranked.sort_by(|a, b| {
+                b.fanout
+                    .cmp(&a.fanout)
+                    .then_with(|| cmp_ids(&a.target.id, &b.target.id))
+            });
+            ranked
                 .into_iter()
                 .filter_map(|r| {
                     let target = file.targets.get(&r.target.id)?;
@@ -402,10 +469,10 @@ pub(crate) fn rows_for(file: &TargetsFile, filter: PanelFilter, today: NaiveDate
                 .filter(|(_, t)| filter == PanelFilter::All || t.is_active())
                 .map(|(id, _)| id)
                 .collect();
-            // Active first, then natural id order.
+            // Active first, then numeric id order.
             ids.sort_by(|a, b| {
-                let rank = |id: &String| (!file.targets[id].is_active(), id_key(id));
-                rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+                let inactive = |id: &String| !file.targets[id].is_active();
+                inactive(a).cmp(&inactive(b)).then_with(|| cmp_ids(a, b))
             });
             ids.into_iter()
                 .filter_map(|id| {
@@ -580,16 +647,9 @@ fn env_includes(filter: EnvFilter, t: &Target, today: NaiveDate) -> bool {
 /// Sort key: overdue dates sort before today's, so ascending due order
 /// already puts overdue first; undated targets go last. The deferred
 /// view leads with the day each target comes back.
-type EnvKey = (
-    bool,
-    Option<NaiveDate>,
-    bool,
-    Option<NaiveDate>,
-    String,
-    Vec<u64>,
-);
+type EnvKey = (bool, Option<NaiveDate>, bool, Option<NaiveDate>, String);
 
-fn env_key(filter: EnvFilter, t: &Target, today: NaiveDate, ledger: &str, id: &str) -> EnvKey {
+fn env_key(filter: EnvFilter, t: &Target, today: NaiveDate, ledger: &str) -> EnvKey {
     let wake = match filter {
         EnvFilter::Deferred => deferred_to(t, today),
         _ => None,
@@ -601,7 +661,6 @@ fn env_key(filter: EnvFilter, t: &Target, today: NaiveDate, ledger: &str, id: &s
         t.due.is_none(),
         t.due,
         ledger.to_string(),
-        id_key(id),
     )
 }
 
@@ -617,7 +676,7 @@ pub(crate) fn environment_panels(
         return Vec::new();
     }
     let mut problems = Vec::new();
-    let mut keyed: Vec<(EnvKey, String, Row)> = Vec::new();
+    let mut keyed: Vec<(EnvKey, String, String, Row)> = Vec::new();
     for (path, members) in &groups {
         let key = ledger_key(path);
         let name = ledger_name(members);
@@ -653,13 +712,19 @@ pub(crate) fn environment_panels(
             r.id = row_id.clone();
             r.extra
                 .insert("navigate".into(), json!({"projectIds": project_ids}));
-            keyed.push((env_key(filter, target, today, &name, id), row_id, r));
+            keyed.push((env_key(filter, target, today, &name), id.clone(), row_id, r));
         }
     }
-    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    // Due date and ledger stay the groups. Ids inside a group compare
+    // as numeric segments; the row id only splits a remaining tie.
+    keyed.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| cmp_ids(&a.1, &b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
     let rows = problems
         .into_iter()
-        .chain(keyed.into_iter().map(|(_, _, r)| r))
+        .chain(keyed.into_iter().map(|(_, _, _, r)| r))
         .collect();
     let filters: Vec<(&str, &str)> = EnvFilter::ALL.iter().map(|f| (f.id(), f.label())).collect();
     vec![panel_json(
@@ -888,7 +953,7 @@ fn dependencies_surface(file: &TargetsFile, id: &str) -> Result<Value, String> {
         .filter(|(_, other)| other.depends_on.iter().any(|d| d == id))
         .map(|(other, _)| other.as_str())
         .collect();
-    dependents.sort_by(|a, b| id_key(a).cmp(&id_key(b)).then_with(|| a.cmp(b)));
+    dependents.sort_by(|a, b| cmp_ids(a, b));
     let mut blocks = Vec::new();
     for (heading, ids) in [("Depends on", deps), ("Needed by", dependents)] {
         blocks.push(json!({"type": "heading", "text": heading}));
@@ -1020,6 +1085,8 @@ fn act(at: &Located, action: &str, value: &ActionValue) -> Result<bool, String> 
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     fn today() -> NaiveDate {
@@ -1027,10 +1094,124 @@ mod tests {
     }
 
     #[test]
-    fn natural_order_sorts_numbers_numerically() {
-        let mut ids = vec!["T10", "T2", "T1.1", "T1", "T9.10", "T9.2"];
-        ids.sort_by(|a, b| id_key(a).cmp(&id_key(b)).then_with(|| a.cmp(b)));
-        assert_eq!(ids, ["T1", "T1.1", "T2", "T9.2", "T9.10", "T10"]);
+    fn ids_sort_numerically_not_lexicographically() {
+        // A string sort yields T10, T2, T2.10, T2.2.
+        let mut loose = vec!["T2", "T10", "T2.10", "T2.2"];
+        loose.sort_by(|a, b| cmp_ids(a, b));
+        assert_eq!(loose, ["T2", "T2.2", "T2.10", "T10"]);
+        assert_eq!(
+            cmp_ids("T2.2", "T2.9").then(cmp_ids("T2.9", "T2.10")),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(cmp_ids("T2", "T2.1"), std::cmp::Ordering::Less);
+        // Only the non-numeric segment falls back to text order.
+        assert_eq!(cmp_ids("A10", "B2"), std::cmp::Ordering::Less);
+        assert_eq!(cmp_ids("T2a", "T2b"), std::cmp::Ordering::Less);
+
+        let file = numbered();
+        let want = ["T2", "T2.2", "T2.10", "T10"];
+        let body = serde_yaml_ng::to_string(&file).unwrap();
+        // Active and all list every target. A string sort would put
+        // T10 first and T2.10 before T2.2.
+        assert_eq!(ids(&rows_for(&file, PanelFilter::Active, today())), want);
+        assert_eq!(ids(&rows_for(&file, PanelFilter::All, today())), want);
+        // T2 is not frontier-ready while its dotted children are open
+        // and missing from depends_on. Peers with nothing between them
+        // still sort numerically inside one fanout group.
+        let mut peers = file;
+        peers.targets.remove("T2.2");
+        peers.targets.remove("T2.10");
+        assert_eq!(
+            ids(&rows_for(&peers, PanelFilter::Frontier, today())),
+            ["T2", "T10"]
+        );
+
+        // The due-date panel and composer completions use the same order.
+        let dir = std::env::temp_dir().join(format!(
+            "bullseye-cmp-ids-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _cleanup = DirGuard(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bullseye.yaml"), body).unwrap();
+        crate::commit_mode::set_persist_override_for_tests(Some(false));
+        let suggested = crate::t3_references::completions(&dir, "t").unwrap();
+        let suggested: Vec<&str> = suggested
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(suggested, want);
+
+        let projects = [crate::t3_plugin::Project {
+            id: "p".into(),
+            title: "P".into(),
+            cwd: dir.clone(),
+        }];
+        let panels = environment_panels(
+            &projects,
+            EnvFilter::All,
+            today(),
+            &mut std::collections::HashMap::new(),
+        );
+        let listed: Vec<&str> = panels[0]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().split_once(':').unwrap().1)
+            .collect();
+        assert_eq!(listed, want);
+    }
+
+    /// Removes a temp ledger and clears the commit-mode override.
+    struct DirGuard<'a>(&'a Path);
+
+    impl Drop for DirGuard<'_> {
+        fn drop(&mut self) {
+            crate::commit_mode::set_persist_override_for_tests(None);
+            let _ = std::fs::remove_dir_all(self.0);
+        }
+    }
+
+    fn numbered() -> TargetsFile {
+        serde_yaml_ng::from_str(
+            r#"
+schema_version: 5
+targets:
+  T2:
+    name: two
+    status: identified
+    value: 1.0
+    cost: 1.0
+    acceptance: [a]
+    discovered: 2026-01-01
+  T10:
+    name: ten
+    status: identified
+    value: 1.0
+    cost: 1.0
+    acceptance: [a]
+    discovered: 2026-01-01
+  T2.10:
+    name: two ten
+    status: identified
+    value: 1.0
+    cost: 1.0
+    acceptance: [a]
+    discovered: 2026-01-01
+  T2.2:
+    name: two two
+    status: identified
+    value: 1.0
+    cost: 1.0
+    acceptance: [a]
+    discovered: 2026-01-01
+"#,
+        )
+        .unwrap()
     }
 
     fn sample() -> TargetsFile {
