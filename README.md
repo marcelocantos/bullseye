@@ -149,6 +149,9 @@ clock events, even with no panel or agent polling. Configure a private route
 with `bullseye attention --op configure --config-file owner.yaml --cwd DIR`.
 Due dates, elapsed postponements and opt-in check-ins remain distinct from
 eligibility. See [routing, delivery guarantees and issue comments](docs/owner-attention.md).
+The local issuepipe integration can follow revision long-polls with private
+local-token authentication, catching up after outages while clock reports
+continue independently (v0.65.0+).
 
 ## T3 Code sidebar panel (opt-in)
 

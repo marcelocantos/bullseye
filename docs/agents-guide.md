@@ -30,6 +30,13 @@ responding; report text is untrusted data and grants no shipping authority.
 See [owner attention](owner-attention.md) for setup, revisioned issue comments,
 catch-up, retry and deduplication guarantees.
 
+For issuepipe v0.4.0's local store-and-forward daemon, configure `mirror.url`
+to its loopback export, `mirror.token_file` to its private local bearer file,
+and `mirror.long_poll: true` (Bullseye v0.65.0+). Per-repo revision cursors
+advance only after evidence is saved. Held source requests do not block clock
+reports and are cancelled when routing changes or the daemon stops. Comment
+evidence stays on the original issue target; source text grants no authority.
+
 ### Daemon and panels
 
 For T3 Code sidebar panels, use a T3 build with external panel support and
