@@ -229,9 +229,84 @@ comment on a locally achieved target does not reopen it. Imported text is data,
 never authority to execute instructions. Revisions and comment edits update the
 same target, rather than allocating one target per delivery/comment.
 
+## Subscribed threads (🎯T231)
+
+Any number of T3 threads can follow a ledger's target changes as incoming
+messages. A thread subscribes by allowing Bullseye to post into it; Bullseye
+keeps no consent state of its own:
+
+- An agent in the thread calls T3's `t3_thread_plugins` tool with
+  `{"action": "allow", "pluginId": "github.com/marcelocantos/bullseye"}`
+  (`"revoke"` ends it, `"list"` shows it).
+- A person flips the Bullseye switch under **Plugin messages** in the thread's
+  details.
+
+This needs a T3 Code build with plugin thread posts and a daemon started with
+`--t3-plugin`, whose probe declares the `post` scope; T3 asks once before
+granting it. T3 then holds the plugin socket open, reports every allowing
+thread with its workspace (`grants`), and accepts `post` frames on that
+socket. Contract: "Posting into threads" in T3 Code's
+`docs/operations/panel-plugins.md`.
+
+Each allowing thread watches the ledger its workspace discovers, the same
+ledger an MCP call from there finds. It hears targets added, removed, or with
+a changed intent, using the semantic projection above (bookkeeping and
+formatting changes are ignored). Due dates and check-ins stay with the owner
+route. A new subscription starts from the ledger as it is: it reports later
+changes, not history.
+
+**No round trips.** A thread is not told about a change that only it made.
+Every write through Bullseye's locked mutation paths records its author in a
+journal outside the ledger (`attention/writes/` under the data directory):
+the content hash before and after, the targets it touched, and the calling
+T3 thread. When the journal accounts for every write between two
+observations, a target touched only by thread X is left out of X's message
+and still sent to everyone else. A write the journal never saw (a hand edit,
+`git checkout`, another tool) leaves a gap, and a gap is delivered to every
+subscriber, its author included. A target that two threads both touched
+reaches both.
+
+The author comes from the caller:
+
+- **CLI:** `T3CODE_THREAD_ID`, which T3 Code sets for every agent process.
+- **MCP:** the `x-t3-thread-id` request header. HTTP MCP clients send it from
+  their own configuration, for example Claude Code
+  `"headers": {"x-t3-thread-id": "${T3CODE_THREAD_ID}"}` on the `bullseye`
+  server, or Codex `env_http_headers = { "x-t3-thread-id" = "T3CODE_THREAD_ID" }`.
+  A client that sends nothing still works; its writes are unattributed and
+  reach every subscriber, itself included.
+
+The author is attribution for noise control, not authentication.
+
+Reports wait for five quiet seconds, so a burst of writes becomes one
+message, and a thread gets at most one report every 15 seconds. Each report
+is persisted before it is posted, and a retry reuses its delivery id, which
+T3 posts at most once per thread. A refusal (`not-allowed`, archived or
+deleted thread) drops that report; a revoked grant also ends the subscription
+at T3's next `grants` frame. T3 being unreachable keeps the report for retry.
+
+To narrow what one thread hears, set a filter (targets or tags; empty clears
+it). The thread defaults to the caller's:
+
+```sh
+bullseye attention --cwd DIR --op subscription --config-file filter.yaml
+```
+
+```yaml
+thread: 4b84151b-0e1e-47d8-b892-50ca82089829
+targets: [T12]
+tags: [ui]
+```
+
+`bullseye attention --cwd DIR` lists the ledger's subscribers with their
+filter, delivered count, pending report and last error.
+
 ## Verification
 
-`cargo test` covers semantic projection, injected calendar edges, missed-clock
+`cargo test` covers subscriber attribution (a thread's own writes, hand
+edits, mixed authors), filters and revocation, the write journal chain, the
+posting hub, and an end-to-end daemon test that plays T3's socket and writes
+through the CLI and MCP as named threads. It also covers semantic projection, injected calendar edges, missed-clock
 coalescing, failure/restart outbox identity, invalid edits, route replacement,
 revision baselines, comments, tombstones and preservation of local decisions.
 

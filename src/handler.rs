@@ -46,10 +46,62 @@ impl ServerHandler for TargetHandler {
     async fn handle_call_tool_request(
         &self,
         params: CallToolRequestParams,
-        _runtime: Arc<dyn McpServer>,
+        runtime: Arc<dyn McpServer>,
     ) -> Result<CallToolResult, CallToolError> {
         let tool: TargetTools = TargetTools::try_from(params)?;
-        run_blocking_call(CALL_DEADLINE, move || dispatch(tool)).await
+        // The calling T3 thread, if its client named one (🎯T231).
+        let actor = runtime
+            .auth_info_cloned()
+            .await
+            .and_then(|info| info.user_id)
+            .and_then(|id| crate::actor::normalize(&id));
+        run_blocking_call(CALL_DEADLINE, move || {
+            crate::actor::run_as(actor, || dispatch(tool))
+        })
+        .await
+    }
+}
+
+/// Lifts the calling T3 thread from the [`crate::actor::HEADER`] request
+/// header into the session's `AuthInfo` (🎯T231), where
+/// [`TargetHandler::handle_call_tool_request`] reads it per call. Bullseye
+/// serves without authentication, so nothing else populates `AuthInfo`; the
+/// thread id rides in `user_id`. A request without the header clears it, so
+/// a session never keeps a stale author.
+pub struct ThreadHeaderMiddleware;
+
+#[async_trait]
+impl rust_mcp_sdk::mcp_http::Middleware for ThreadHeaderMiddleware {
+    async fn handle<'req>(
+        &self,
+        mut req: rust_mcp_sdk::mcp_http::http::Request<&'req str>,
+        state: Arc<rust_mcp_sdk::mcp_http::McpAppState>,
+        next: rust_mcp_sdk::mcp_http::MiddlewareNext<'req>,
+    ) -> rust_mcp_sdk::mcp_server::error::TransportServerResult<
+        rust_mcp_sdk::mcp_http::http::Response<rust_mcp_sdk::mcp_http::GenericBody>,
+    > {
+        let thread = req
+            .headers()
+            .get(crate::actor::HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(crate::actor::normalize);
+        if let Some(thread) = thread
+            && req
+                .extensions()
+                .get::<rust_mcp_sdk::auth::AuthInfo>()
+                .is_none()
+        {
+            req.extensions_mut().insert(rust_mcp_sdk::auth::AuthInfo {
+                token_unique_id: format!("t3-thread:{thread}"),
+                client_id: None,
+                user_id: Some(thread),
+                scopes: None,
+                expires_at: None,
+                audience: None,
+                extra: None,
+            });
+        }
+        next(req, state).await
     }
 }
 

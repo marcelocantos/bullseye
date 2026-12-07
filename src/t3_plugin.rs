@@ -258,6 +258,10 @@ pub enum ClientMessage {
         request_id: String,
         error: String,
     },
+    /// The full list of threads that allow Bullseye to post (🎯T231).
+    Grants(Vec<crate::t3_posts::Grant>),
+    /// T3's answer to one of our `post` frames, passed through whole.
+    PostResult(Value),
 }
 
 pub(crate) fn utf16_len(s: &str) -> usize {
@@ -515,8 +519,37 @@ pub fn parse_client_message(text: &str) -> Result<ClientMessage, String> {
                 },
             )
         }
+        "grants" => parse_grants(&msg).map(ClientMessage::Grants),
+        "post-result" => {
+            id_field(&msg, "requestId")?;
+            Ok(ClientMessage::PostResult(msg))
+        }
         other => Err(format!("unknown frame type `{}`", clip(other, 64))),
     }
+}
+
+/// `{"type":"grants","protocol":1,"grants":[{threadId,cwd,title}]}`.
+fn parse_grants(msg: &Value) -> Result<Vec<crate::t3_posts::Grant>, String> {
+    let list = msg
+        .get("grants")
+        .and_then(Value::as_array)
+        .ok_or("`grants` must be an array")?;
+    if list.len() > crate::t3_posts::MAX_GRANTS {
+        return Err("too many grants".into());
+    }
+    list.iter()
+        .map(|g| {
+            if !g.is_object() {
+                return Err("each grant must be an object".to_string());
+            }
+            let title = g.get("title").and_then(Value::as_str).unwrap_or_default();
+            Ok(crate::t3_posts::Grant {
+                thread_id: id_field(g, "threadId")?,
+                cwd: validate_cwd(string_field(g, "cwd")?)?,
+                title: clip(title, MAX_TEXT_UNITS),
+            })
+        })
+        .collect()
 }
 
 /// Truncate to at most `max_units` UTF-16 code units without splitting
@@ -670,8 +703,16 @@ async fn serve_connection(mut socket: WebSocket, _slot: OwnedSemaphorePermit) {
     let mut subs: HashMap<String, Sub> = HashMap::new();
     let mut ticker = tokio::time::interval(POLL_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Posts queued by the attention observer for this socket (🎯T231).
+    let (outgoing, mut posts) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let connection = PostingConnection(crate::t3_posts::connection_id());
     loop {
         tokio::select! {
+            Some(frame) = posts.recv() => {
+                if send(&mut socket, frame).await.is_err() {
+                    return;
+                }
+            }
             incoming = socket.recv() => {
                 let text = match incoming {
                     None | Some(Err(_) | Ok(Message::Close(_))) => return,
@@ -689,6 +730,12 @@ async fn serve_connection(mut socket: WebSocket, _slot: OwnedSemaphorePermit) {
                     }
                     Ok(ClientMessage::Unsubscribe { subscription_id }) => {
                         subs.remove(&subscription_id);
+                    }
+                    Ok(ClientMessage::Grants(grants)) => {
+                        crate::t3_posts::on_grants(connection.0, outgoing.clone(), grants);
+                    }
+                    Ok(ClientMessage::PostResult(frame)) => {
+                        crate::t3_posts::on_result(frame);
                     }
                     Ok(ClientMessage::Subscribe(req)) => {
                         if subs.len() >= MAX_SUBSCRIPTIONS && !subs.contains_key(&req.subscription_id) {
@@ -764,6 +811,15 @@ async fn serve_connection(mut socket: WebSocket, _slot: OwnedSemaphorePermit) {
                 }
             }
         }
+    }
+}
+
+/// Withdraws this socket as the posting connection however the task ends.
+struct PostingConnection(u64);
+
+impl Drop for PostingConnection {
+    fn drop(&mut self) {
+        crate::t3_posts::on_disconnect(self.0);
     }
 }
 

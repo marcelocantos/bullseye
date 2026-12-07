@@ -69,6 +69,8 @@ gatecheck.rs           — Cited gate/attestation validation at achieve time
 github.rs / github_issues.rs — GitHub issue integrations
 bounded.rs / cache.rs / repo_guard.rs — Bounds, caching and repo guardrails
 repo_identity.rs       — Remote-derived repo identity for external ledgers
+actor.rs / write_journal.rs — Calling T3 thread; who changed which targets (🎯T231)
+t3_posts.rs            — Posting into T3 threads that allow Bullseye (🎯T231)
 t3_plugin.rs           — Opt-in T3 panel WebSocket + probe at /plugins/t3 (🎯T114)
 t3_panels.rs           — T3 panel rows, surfaces and row actions (🎯T116)
 t3_discovery.rs        — Advertises that endpoint to T3 Code's plugin discovery
@@ -208,6 +210,16 @@ uses `t3_plugin` from its YAML configuration. Tests: `tests/t3_plugin_test.rs` b
 ledgers with the real CLI and through row actions, and checks panels,
 surfaces, results, manifest publication, probe, withdrawal and
 single-slot takeover; it runs under `make gate` via `cargo test`.
+
+**Thread subscriptions (🎯T231).** The probe also declares the `post` scope.
+T3 then holds the plugin socket open, sends `grants` (threads that allow
+Bullseye, with their workspaces) and accepts `post` frames;
+`src/t3_posts.rs` holds that connection and `src/attention/subscribers.rs`
+turns grants into subscribers that hear their workspace ledger's target
+changes. Writes record their author (`src/actor.rs`: `T3CODE_THREAD_ID` in
+the CLI, the `x-t3-thread-id` header over MCP via the
+`ThreadHeaderMiddleware`) in `src/write_journal.rs`, so a thread is not told
+about changes only it made. Details: `docs/owner-attention.md`.
 
 `--default-location` is process-wide, so under the daemon it is a
 machine-wide default rather than a per-invocation choice.

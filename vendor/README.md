@@ -19,6 +19,12 @@ see each `LICENSE`).
   types remain because server traits and runtimes reference them even with
   auth disabled. Auth-only helpers and disabled SSE paths have narrow feature
   guards to avoid misleading warnings in Bullseye's feature set.
+- **Patch (🎯T231)**: `HyperServerOptions::middlewares`, extra request
+  middlewares appended after DNS-rebinding protection and authentication.
+  Bullseye registers `ThreadHeaderMiddleware`, which lifts the
+  `x-t3-thread-id` header into the session's `AuthInfo` so tool calls know
+  the calling T3 thread. Re-apply on refresh unless upstream has an
+  equivalent hook.
 - **Wired via** `[patch.crates-io]` in the root `Cargo.toml`.
 
 ## Manual refresh policy (accepted)

@@ -1465,7 +1465,10 @@ fn persist_locked_targets(
 /// exist (import creates the shadow directory beforehand).
 pub fn with_locked_write(path: &Path, file: &TargetsFile) -> Result<(), MutationError> {
     let _lock = acquire_lock(path)?;
+    // Wholesale replacement: the prior state is whatever parses now (🎯T231).
+    let before = parse_file_raw(path).ok();
     persist_locked_targets(path, file, None)?;
+    crate::write_journal::record(path, before.as_ref(), file);
     Ok(())
 }
 
@@ -1543,6 +1546,8 @@ where
             parse_file_raw(path).map_err(MutationError::Load)?
         };
         let stamp_before = if commit_mode { None } else { file_stamp(path) };
+        // The journal records who changed which targets (🎯T231).
+        let before = file.clone();
 
         let output = f(&mut file).map_err(|e| MutationError::Apply(e.into()))?;
 
@@ -1563,7 +1568,10 @@ where
         }
 
         match persist_locked_targets(path, &file, parent_before.as_deref()) {
-            Ok(()) => return Ok(output),
+            Ok(()) => {
+                crate::write_journal::record(path, Some(&before), &file);
+                return Ok(output);
+            }
             Err(MutationError::Conflict { .. })
                 if commit_mode && attempt + 1 < PERSIST_CONFLICT_ATTEMPTS =>
             {
