@@ -100,6 +100,11 @@ async fn main() -> SdkResult<()> {
     // `serve` starts the HTTP transport and never returns; it is handled
     // before the subcommand table because it is async and the table's
     // arms all exit the process (🎯T78).
+    // CLI writes are attributed to the T3 thread that ran them (🎯T231). The
+    // daemon never reads this: its callers name themselves per request.
+    if rest.first().is_none_or(|a| a != "serve") {
+        bullseye::actor::adopt_process_env();
+    }
     if rest.first().is_some_and(|a| a == "serve") {
         let serve_args = &rest[1..];
         if has_flag(serve_args, "--help") {
@@ -1438,6 +1443,9 @@ async fn serve_http(addr: &str, t3_plugin: bool) -> SdkResult<()> {
         HyperServerOptions {
             host: host.clone(),
             port,
+            middlewares: vec![std::sync::Arc::new(
+                bullseye::handler::ThreadHeaderMiddleware,
+            )],
             ..Default::default()
         },
     );

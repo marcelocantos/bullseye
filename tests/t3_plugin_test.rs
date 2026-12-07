@@ -122,8 +122,18 @@ impl Daemon {
     }
 
     /// Run the CLI against a workspace, as a separate process.
-    fn cli(&self, cwd: &Path, args: &[&str]) {
-        let out = Command::new(BIN)
+    fn cli(&self, cwd: &Path, args: &[&str]) -> String {
+        self.cli_as(None, cwd, args)
+    }
+
+    /// Run the CLI as an agent in T3 thread `thread` would (🎯T231).
+    fn cli_as(&self, thread: Option<&str>, cwd: &Path, args: &[&str]) -> String {
+        let mut cmd = Command::new(BIN);
+        match thread {
+            Some(thread) => cmd.env("T3CODE_THREAD_ID", thread),
+            None => cmd.env_remove("T3CODE_THREAD_ID"),
+        };
+        let out = cmd
             .env("BULLSEYE_GITHUB_AUTO_LINK", "0")
             .arg("--no-config")
             .arg(args[0])
@@ -140,6 +150,7 @@ impl Daemon {
             "bullseye {args:?} failed:\n{text}\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        text.into_owned()
     }
 
     /// Add target `id` (named after itself) through the CLI.
@@ -895,7 +906,7 @@ fn enabled_daemon_advertises_the_agreed_manifest_and_answers_the_probe() {
     assert!(head.contains("content-type: application/json"), "{head}");
     assert_eq!(
         body,
-        r#"{"protocol":1,"id":"github.com/marcelocantos/bullseye","name":"Bullseye","scopes":["thread","environment","links","completions"],"links":[{"id":"target","prefix":"bullseye://","click":"card"}],"completions":[{"id":"target","trigger":"@","label":"Targets","prefix":"target","match":"^(🎯)?[Tt]\\d[\\d.]*$"}]}"#
+        r#"{"protocol":1,"id":"github.com/marcelocantos/bullseye","name":"Bullseye","scopes":["thread","environment","links","completions","post"],"links":[{"id":"target","prefix":"bullseye://","click":"card"}],"completions":[{"id":"target","trigger":"@","label":"Targets","prefix":"target","match":"^(🎯)?[Tt]\\d[\\d.]*$"}]}"#
     );
 
     // A browser's request is refused, probe or not.
@@ -1693,5 +1704,196 @@ fn references_to_repo_keyed_ledgers_name_the_remote() {
             .unwrap()
             .starts_with("🎯T1"),
         "{card}"
+    );
+}
+
+// --- 🎯T231: posting target changes into subscribed threads ---
+
+/// One MCP `bullseye_commit` track call, sent the way a client configured
+/// to forward its T3 thread does: with `x-t3-thread-id` on every request.
+fn mcp_track_as(port: u16, thread: &str, cwd: &Path, id: &str) {
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    let curl = |session: Option<&str>, body: &str| -> String {
+        let mut args: Vec<String> = [
+            "-s",
+            "-i",
+            "--max-time",
+            "20",
+            "-X",
+            "POST",
+            &url,
+            "-H",
+            "Content-Type: application/json",
+            "-H",
+            "Accept: application/json, text/event-stream",
+            "-H",
+            "MCP-Protocol-Version: 2025-11-25",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        args.push("-H".into());
+        args.push(format!("x-t3-thread-id: {thread}"));
+        if let Some(session) = session {
+            args.push("-H".into());
+            args.push(format!("mcp-session-id: {session}"));
+        }
+        args.push("-d".into());
+        args.push(body.into());
+        let out = Command::new("curl").args(&args).output().expect("curl");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let init = curl(
+        None,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+    );
+    let session = init
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("mcp-session-id")
+                .then(|| value.trim().to_string())
+        })
+        .unwrap_or_else(|| panic!("no session id in {init}"));
+    curl(
+        Some(&session),
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    );
+    let call = json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "bullseye_commit", "arguments": {
+            "cwd": cwd, "op": "track", "id": id, "name": id,
+            "acceptance": ["a"], "adopt_command_checks": false,
+        }},
+    });
+    let reply = curl(Some(&session), &call.to_string());
+    assert!(reply.contains("ok: true"), "MCP track failed: {reply}");
+}
+
+impl Client {
+    /// Play T3: announce which threads allow Bullseye to post.
+    fn grants(&mut self, grants: &[(&str, &Path)]) {
+        let list: Vec<Value> = grants
+            .iter()
+            .map(|(thread, cwd)| json!({"threadId": thread, "cwd": cwd, "title": thread}))
+            .collect();
+        self.send(&json!({"type": "grants", "protocol": 1, "grants": list}));
+    }
+
+    /// Every `post` that arrives within `window`, each answered as posted.
+    fn posts_within(&mut self, window: Duration) -> Vec<Value> {
+        let deadline = Instant::now() + window;
+        let mut posts = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return posts;
+            }
+            match self.next(left) {
+                Frame::Panels(frame) if frame["type"] == "post" => {
+                    self.send(&json!({
+                        "type": "post-result", "requestId": frame["requestId"],
+                        "deliveryId": frame["deliveryId"], "ok": true,
+                        "status": "posted", "messageId": "plugin-post:test",
+                        "delivery": "started",
+                    }));
+                    posts.push(frame);
+                }
+                Frame::Panels(_) => {}
+                Frame::Quiet => return posts,
+                Frame::Closed(code) => panic!("T3 socket closed: {code:?}"),
+            }
+        }
+    }
+}
+
+/// Long enough for the quiet spell (5 s), a scan (2 s) and a loaded machine.
+const POST_WINDOW: Duration = Duration::from_secs(14);
+
+fn post_threads(posts: &[Value]) -> Vec<String> {
+    let mut threads: Vec<String> = posts
+        .iter()
+        .map(|p| p["threadId"].as_str().expect("threadId").to_string())
+        .collect();
+    threads.sort();
+    threads
+}
+
+#[test]
+fn target_changes_reach_subscribed_threads_but_never_their_authors() {
+    let daemon = Daemon::start(&["--t3-plugin"], &[]);
+    let work = daemon.ledger("work", 1);
+    let mut t3 = daemon.connect();
+    t3.grants(&[("A", &work), ("B", &work)]);
+    // Wait until both subscriptions exist, so later writes are changes.
+    let deadline = Instant::now() + CHANGE_DEADLINE;
+    while !daemon
+        .cli(&work, &["attention"])
+        .contains("\"thread\": \"B\"")
+    {
+        assert!(Instant::now() < deadline, "subscriptions never appeared");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(
+        post_threads(&t3.posts_within(Duration::from_secs(8))),
+        Vec::<String>::new()
+    );
+
+    // A CLI write from thread A reaches B only.
+    daemon.cli_as(
+        Some("A"),
+        &work,
+        &[
+            "commit",
+            "--op",
+            "track",
+            "--name",
+            "T2",
+            "--acceptance",
+            "a",
+            "--id",
+            "T2",
+        ],
+    );
+    let posts = t3.posts_within(POST_WINDOW);
+    assert_eq!(post_threads(&posts), ["B"]);
+    let text = posts[0]["text"].as_str().expect("text");
+    assert!(text.contains("🎯T2"), "{text}");
+    assert!(
+        posts[0]["deliveryId"]
+            .as_str()
+            .is_some_and(|d| d.len() <= 128)
+    );
+
+    // An MCP write carrying thread B's header reaches A only.
+    mcp_track_as(daemon.port, "B", &work, "T3");
+    assert_eq!(post_threads(&t3.posts_within(POST_WINDOW)), ["A"]);
+
+    // A hand edit has no author Bullseye knows: everyone hears it.
+    let ledger = work.join("bullseye.yaml");
+    let text = std::fs::read_to_string(&ledger).expect("ledger");
+    std::fs::write(&ledger, text.replace("name: T1", "name: T1 renamed")).expect("edit");
+    assert_eq!(post_threads(&t3.posts_within(POST_WINDOW)), ["A", "B"]);
+
+    // Revoking both grants ends both subscriptions.
+    t3.grants(&[]);
+    std::thread::sleep(Duration::from_secs(3));
+    daemon.cli(
+        &work,
+        &[
+            "commit",
+            "--op",
+            "track",
+            "--name",
+            "T4",
+            "--acceptance",
+            "a",
+            "--id",
+            "T4",
+        ],
+    );
+    assert_eq!(
+        post_threads(&t3.posts_within(POST_WINDOW)),
+        Vec::<String>::new()
     );
 }

@@ -21,6 +21,7 @@ mod disposition;
 pub mod link;
 #[cfg(feature = "github-issues")]
 mod source;
+mod subscribers;
 
 const SCAN_SECONDS: u64 = 2;
 const NETWORK_SECONDS: u64 = 5;
@@ -180,6 +181,17 @@ struct Observation {
     mirror_revisions: BTreeMap<i64, u64>,
     mirror_errors: BTreeMap<i64, String>,
     mirror_next: i64,
+    /// Content hash of the ledger at `targets`, for write attribution
+    /// (🎯T231). Empty until the first subscriber observation.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    ledger_hash: String,
+    /// When a reason was last queued; subscriber reports wait for quiet.
+    #[serde(skip_serializing_if = "is_zero")]
+    last_queued: i64,
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,6 +206,12 @@ struct Document {
     version: u32,
     sequence: u64,
     routes: BTreeMap<PathBuf, Watch>,
+    /// Threads that allow Bullseye to post into them, by thread id (🎯T231).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    subscribers: BTreeMap<String, subscribers::Subscriber>,
+    /// Optional per-thread narrowing of what a subscriber hears.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    filters: BTreeMap<String, subscribers::ThreadFilter>,
 }
 
 fn location() -> PathBuf {
@@ -352,21 +370,16 @@ fn reason(
     }
 }
 
-fn observe(watch: &mut Watch, file: &TargetsFile, now: i64, today: NaiveDate) {
-    let snapshot = semantic(file);
-    let state = &mut watch.observation;
-    let eligible: BTreeSet<String> = crate::graph::frontier_on(file, today)
-        .into_iter()
-        .map(|t| t.id)
-        .collect();
-    let ids: BTreeSet<_> = snapshot
-        .keys()
-        .chain(state.targets.keys())
-        .cloned()
-        .collect();
-    for id in ids {
-        if snapshot.get(&id) != state.targets.get(&id) {
-            let why = match (state.targets.get(&id), snapshot.get(&id)) {
+/// Targets whose semantic projection differs, with a one-line explanation.
+fn changes(
+    before: &BTreeMap<String, Value>,
+    after: &BTreeMap<String, Value>,
+) -> Vec<(String, String)> {
+    let ids: BTreeSet<_> = after.keys().chain(before.keys()).cloned().collect();
+    ids.into_iter()
+        .filter(|id| after.get(id) != before.get(id))
+        .map(|id| {
+            let why = match (before.get(&id), after.get(&id)) {
                 (None, _) => "Target added".into(),
                 (_, None) => "Target removed".into(),
                 (Some(before), Some(after)) => {
@@ -384,11 +397,23 @@ fn observe(watch: &mut Watch, file: &TargetsFile, now: i64, today: NaiveDate) {
                     )
                 }
             };
-            state.queued.insert(
-                format!("ledger_changed:{id}"),
-                reason(file, &id, "ledger_changed", why, &eligible),
-            );
-        }
+            (id, why)
+        })
+        .collect()
+}
+
+fn observe(watch: &mut Watch, file: &TargetsFile, now: i64, today: NaiveDate) {
+    let snapshot = semantic(file);
+    let state = &mut watch.observation;
+    let eligible: BTreeSet<String> = crate::graph::frontier_on(file, today)
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    for (id, why) in changes(&state.targets, &snapshot) {
+        state.queued.insert(
+            format!("ledger_changed:{id}"),
+            reason(file, &id, "ledger_changed", why, &eligible),
+        );
     }
     state.targets = snapshot;
     let mut current_clocks = BTreeMap::new();
@@ -506,7 +531,19 @@ pub fn tick_at(now: i64, today: NaiveDate) -> Result<(), String> {
 }
 
 fn tick_path(path: &Path, now: i64, today: NaiveDate) -> Result<(), String> {
-    if !path.exists() {
+    tick_with(path, now, today, &crate::t3_posts::Hub)
+}
+
+/// One scan with an injectable poster, so subscriber delivery is testable
+/// without a T3 connection.
+fn tick_with(
+    path: &Path,
+    now: i64,
+    today: NaiveDate,
+    poster: &dyn crate::t3_posts::Poster,
+) -> Result<(), String> {
+    let grants = poster.grants();
+    if !path.exists() && grants.as_ref().is_none_or(Vec::is_empty) {
         return Ok(());
     }
     #[cfg(feature = "github-issues")]
@@ -662,7 +699,7 @@ fn tick_path(path: &Path, now: i64, today: NaiveDate) -> Result<(), String> {
             save(path, &document)?;
         }
     }
-    Ok(())
+    subscribers::tick(path, now, today, grants, poster)
 }
 
 /// Shared CLI/MCP entry. No query needs to read the webhook credential.
@@ -686,8 +723,22 @@ pub fn request(cwd: &str, op: &str, input: Option<&str>) -> Result<String, Strin
     }
     if op == "status" {
         let document = read_document(&path)?;
-        let value = document.routes.get(&ledger).map(|watch| json!({"ledger":ledger,"config":watch.config,"delivered":watch.observation.delivered,"pending":watch.observation.pending,"queued_reasons":watch.observation.queued.len(),"last_error":watch.observation.last_error,"mirror_error":watch.observation.mirror_error,"mirror_revisions":watch.observation.mirror_revisions,"mirror_errors":watch.observation.mirror_errors}));
+        let subscribers = subscribers::status(&document.subscribers, &document.filters, &ledger);
+        let mut value = document.routes.get(&ledger).map(|watch| json!({"ledger":ledger,"config":watch.config,"delivered":watch.observation.delivered,"pending":watch.observation.pending,"queued_reasons":watch.observation.queued.len(),"last_error":watch.observation.last_error,"mirror_error":watch.observation.mirror_error,"mirror_revisions":watch.observation.mirror_revisions,"mirror_errors":watch.observation.mirror_errors}));
+        // Subscribed threads (🎯T231) ride alongside the owner route; a
+        // ledger with subscribers but no route still reports them.
+        if !subscribers.is_empty() {
+            let object = value.get_or_insert_with(|| json!({"ledger": ledger}));
+            object["subscribers"] = Value::Array(subscribers);
+        }
         return serde_json::to_string_pretty(&value).map_err(|e| e.to_string());
+    }
+    if op == "subscription" {
+        let _lock = lock(&path)?;
+        let mut document = read_document(&path)?;
+        let result = subscribers::configure_filter(&mut document.filters, input)?;
+        save(&path, &document)?;
+        return Ok(result.to_string());
     }
     let _lock = lock(&path)?;
     let mut document = read_document(&path)?;
@@ -735,7 +786,12 @@ pub fn request(cwd: &str, op: &str, input: Option<&str>) -> Result<String, Strin
         "disable" => {
             document.routes.remove(&ledger);
         }
-        _ => return Err("attention op must be status, configure, disable or disposition".into()),
+        _ => {
+            return Err(
+                "attention op must be status, configure, disable, disposition or subscription"
+                    .into(),
+            );
+        }
     }
     save(&path, &document)?;
     Ok(

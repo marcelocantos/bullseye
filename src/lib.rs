@@ -1,6 +1,7 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod actor;
 pub mod api;
 pub mod apply;
 pub mod attention;
@@ -34,9 +35,11 @@ pub mod store;
 pub mod t3_discovery;
 pub mod t3_panels;
 pub mod t3_plugin;
+pub mod t3_posts;
 pub mod t3_references;
 pub mod tools;
 pub mod version;
+pub mod write_journal;
 
 #[cfg(test)]
 mod domain_status_tests;

@@ -148,6 +148,12 @@ pub struct HyperServerOptions {
     /// Optional observer for incoming/outgoing messages.
     /// Implementations should be fast and preferably non-blocking.
     pub message_observer: Option<Arc<dyn McpObserver<ClientMessage, ServerMessage>>>,
+
+    /// Bullseye local patch (🎯T231): extra request middlewares, run after
+    /// DNS-rebinding protection and authentication, in order. Bullseye uses
+    /// one to lift the calling T3 thread from a request header into the
+    /// session's `AuthInfo`.
+    pub middlewares: Vec<Arc<dyn Middleware>>,
 }
 
 impl HyperServerOptions {
@@ -291,6 +297,7 @@ impl Default for HyperServerOptions {
             health_endpoint: None,
             health_handler: None,
             message_observer: None,
+            middlewares: Vec::new(),
         }
     }
 }
@@ -348,6 +355,7 @@ impl HyperServer {
             )));
         }
 
+        let extra_middlewares = std::mem::take(&mut server_options.middlewares);
         let http_handler = {
             #[cfg(feature = "auth")]
             {
@@ -356,6 +364,7 @@ impl HyperServer {
                 if let Some(auth_provider) = auth_provider.as_ref() {
                     middlewares.push(Arc::new(AuthMiddleware::new(auth_provider.clone())))
                 }
+                middlewares.extend(extra_middlewares);
                 McpHttpHandler::new(
                     auth_provider,
                     middlewares,
@@ -363,7 +372,10 @@ impl HyperServer {
                 )
             }
             #[cfg(not(feature = "auth"))]
-            McpHttpHandler::new(middlewares, server_options.health_handler.clone())
+            {
+                middlewares.extend(extra_middlewares);
+                McpHttpHandler::new(middlewares, server_options.health_handler.clone())
+            }
         };
 
         let app = app_routes(Arc::clone(&state), &server_options, http_handler);
