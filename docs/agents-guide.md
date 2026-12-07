@@ -32,7 +32,7 @@ Record one report outcome with `bullseye_attention op=disposition`, supplying
 `wake_id` in `config`. This upserts PO bookkeeping without a self-wake; an
 identical retry is a no-op. Ordinary context, status and tag edits remain
 observable intent, so do not use them solely to acknowledge the report.
-Unreleased: discovering a GitHub-backed ledger automatically connects its local
+Discovering a GitHub-backed ledger automatically connects its local
 issuepipe source, independently of PO nomination. `bullseye_github_link` /
 `bullseye github-link` expose status and retry. Every linked issue remains a
 target through its whole lifecycle; rejection or retirement is recorded on the
@@ -132,7 +132,7 @@ but no MCP client can talk to it.
    effect on the next session start. Tools added in this step are not
    visible to the running session.
 5. **Verify end-to-end.** First run `bullseye --version` — this release
-   prints `bullseye 0.61.0 (<12-hex>)` (crate version plus
+   prints `bullseye 0.66.0 (<12-hex>)` (crate version plus
    build provenance). Then in a fresh session call `bullseye_open`
    with `cwd` set to any project — it should return either a context
    summary, an init prompt for repos with no `bullseye.yaml`, or a

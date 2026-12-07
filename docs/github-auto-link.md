@@ -1,4 +1,4 @@
-# Every GitHub issue remains a target (🎯T223, unreleased)
+# Every GitHub issue remains a target (🎯T223, v0.66.0)
 
 Opening or discovering a ledger with a GitHub `origin` queues its repository
 for the local issuepipe daemon. This is the default: no handwritten repo ID,
@@ -178,8 +178,8 @@ policy above; those old results do not attest the revised behavior.
   opt-out did not disable following, and both MCP and CLI refused enable/disable.
   No new public issues or comments were created.
 
-This is local, unreleased verification. The shared daemon remains v0.65.0 and
-its CV manual route is unchanged. The live journey uses existing source data;
+The journey above ran on the tree before publication. v0.66.0 is the release
+that carries this behavior. The live journey uses existing source data;
 deterministic source lifecycle changes and held/failing provider conditions
 belong to the controlled regression, not that live run.
 
