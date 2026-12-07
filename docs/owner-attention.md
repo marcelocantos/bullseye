@@ -271,7 +271,7 @@ The author comes from the caller:
 - **CLI:** `T3CODE_THREAD_ID`, which T3 Code sets for every agent process.
 - **MCP:** the `x-t3-thread-id` request header. HTTP MCP clients send it from
   their own configuration, for example Claude Code
-  `"headers": {"x-t3-thread-id": "${T3CODE_THREAD_ID}"}` on the `bullseye`
+  `"headers": {"x-t3-thread-id": "${T3CODE_THREAD_ID:-}"}` on the `bullseye`
   server, or Codex `env_http_headers = { "x-t3-thread-id" = "T3CODE_THREAD_ID" }`.
   A client that sends nothing still works; its writes are unattributed and
   reach every subscriber, itself included.

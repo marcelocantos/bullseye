@@ -218,6 +218,12 @@ fn location() -> PathBuf {
     config::external_root().join("attention/routes.yaml")
 }
 
+/// Whether this data directory has any attention state. The write journal
+/// is only read by attention, so writes are only journalled when it exists.
+pub fn in_use() -> bool {
+    location().exists()
+}
+
 fn read_document(path: &Path) -> Result<Document, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => {

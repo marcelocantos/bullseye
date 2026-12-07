@@ -17,7 +17,10 @@
 //! change from anyone else.
 //!
 //! Recording is best effort. A journal failure never fails the ledger write;
-//! it only costs precision (the next observation sees a gap).
+//! it only costs precision (the next observation sees a gap). Nothing is
+//! recorded until the data directory has attention state: a write made
+//! before the first subscription is not needed, because a new subscriber
+//! starts from the ledger as it then is.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
@@ -85,6 +88,12 @@ fn changed_targets(before: Option<&TargetsFile>, after: &TargetsFile) -> Vec<Str
 
 /// Record a completed write of `ledger` from `before` to `after`.
 pub fn record(ledger: &Path, before: Option<&TargetsFile>, after: &TargetsFile) {
+    // Only attention reads the journal; a data directory without attention
+    // state gets no journal files (and tests that never configure attention
+    // leave nothing behind).
+    if !crate::attention::in_use() {
+        return;
+    }
     if let Err(error) = try_record(ledger, before, after) {
         eprintln!("bullseye: write journal: {error}");
     }
@@ -200,12 +209,29 @@ mod tests {
         file
     }
 
+    fn attention_in_use(root: &Path) {
+        std::fs::create_dir_all(root.join("attention")).unwrap();
+        std::fs::write(root.join("attention/routes.yaml"), "version: 1\n").unwrap();
+    }
+
+    #[test]
+    fn nothing_is_recorded_without_attention_state() {
+        let root = tempfile::tempdir().unwrap();
+        config::set_external_root_override(Some(root.path().to_path_buf()));
+        let ledger = root.path().join("bullseye.yaml");
+        std::fs::write(&ledger, "").unwrap();
+        record(&ledger, None, &file_with(&[("T1", "one")]));
+        assert!(!root.path().join("attention").exists());
+        config::set_external_root_override(None);
+    }
+
     #[test]
     fn a_chain_attributes_each_target_to_its_writers() {
         let root = tempfile::tempdir().unwrap();
         config::set_external_root_override(Some(root.path().to_path_buf()));
         let ledger = root.path().join("bullseye.yaml");
         std::fs::write(&ledger, "").unwrap();
+        attention_in_use(root.path());
         let a = file_with(&[("T1", "one")]);
         let b = file_with(&[("T1", "one"), ("T2", "two")]);
         let c = file_with(&[("T1", "uno"), ("T2", "two")]);
@@ -238,6 +264,7 @@ mod tests {
         config::set_external_root_override(Some(root.path().to_path_buf()));
         let ledger = root.path().join("bullseye.yaml");
         std::fs::write(&ledger, "").unwrap();
+        attention_in_use(root.path());
         let a = file_with(&[("T1", "one")]);
         record(&ledger, Some(&a), &a);
         assert!(read(&journal_path(&ledger)).is_empty());
