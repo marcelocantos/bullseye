@@ -79,7 +79,7 @@ fn location(routes: &Path) -> PathBuf {
     routes.with_file_name("github-links.yaml")
 }
 
-pub(super) fn acquire(routes: &Path) -> Result<std::fs::File, String> {
+pub(super) fn acquire(routes: &Path) -> Result<super::StateLock, String> {
     super::lock(&location(routes))
 }
 

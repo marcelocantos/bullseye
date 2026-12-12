@@ -10,6 +10,19 @@ use tokio::{sync::Notify, task::JoinHandle};
 
 const SOURCE_TIMEOUT_SECONDS: u64 = 70; // Provider holds a request for at most 60s.
 const SOURCE_RETRY_SECONDS: u64 = 1;
+/// A source that keeps failing waits up to this long between attempts (🎯T243).
+const SOURCE_BACKOFF_CAP_SECONDS: u64 = 300;
+
+/// Delay before the next attempt after `failures` consecutive failures: the
+/// normal pace when healthy, doubling per failure up to the cap. A worker
+/// whose checkout is gone used to retry every second forever, each attempt
+/// spawning git and re-reading the attention state under its lock.
+fn source_delay(failures: u32) -> Duration {
+    let seconds = SOURCE_RETRY_SECONDS
+        .saturating_mul(1_u64 << failures.min(16))
+        .min(SOURCE_BACKOFF_CAP_SECONDS);
+    Duration::from_secs(seconds)
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Export {
@@ -356,6 +369,7 @@ async fn run(path: PathBuf, ledger: PathBuf, repo: i64, config: Source, changed:
         }
     };
     let mirror = config.mirror();
+    let mut failures: u32 = 0;
     loop {
         let started = tokio::time::Instant::now();
         let (state_path, source_ledger, source_config) =
@@ -386,9 +400,14 @@ async fn run(path: PathBuf, ledger: PathBuf, repo: i64, config: Source, changed:
             Err(error) => Err(error),
         };
         match result {
-            Ok(true) => changed.notify_one(),
-            Ok(false) => {}
+            Ok(changed_ledger) => {
+                failures = 0;
+                if changed_ledger {
+                    changed.notify_one();
+                }
+            }
             Err(error) => {
+                failures = failures.saturating_add(1);
                 let (path, ledger, config) = (path.clone(), ledger.clone(), config.clone());
                 if let Err(error) = tokio::task::spawn_blocking(move || {
                     record_error(&path, &ledger, &config, repo, error)
@@ -403,14 +422,38 @@ async fn run(path: PathBuf, ledger: PathBuf, repo: i64, config: Source, changed:
         // A normal unchanged response held for 60s needs no extra delay.
         // Bound retries and protect against a server returning unchanged
         // snapshots immediately instead of honoring wait_after.
-        let minimum = Duration::from_secs(SOURCE_RETRY_SECONDS);
-        tokio::time::sleep_until(started + minimum).await;
+        tokio::time::sleep_until(started + source_delay(failures)).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 🎯T243: a source that keeps failing slows to the cap; a success
+    /// returns it to the normal pace.
+    #[test]
+    fn failing_source_backs_off_to_the_cap() {
+        assert_eq!(source_delay(0), Duration::from_secs(SOURCE_RETRY_SECONDS));
+        assert_eq!(source_delay(1), Duration::from_secs(2));
+        assert_eq!(
+            source_delay(9),
+            Duration::from_secs(SOURCE_BACKOFF_CAP_SECONDS)
+        );
+        assert_eq!(
+            source_delay(u32::MAX),
+            Duration::from_secs(SOURCE_BACKOFF_CAP_SECONDS)
+        );
+        // Attempts by a permanently failing source over one hour: the old loop
+        // made about 3600; with backoff it settles at one per cap interval.
+        let (mut elapsed, mut attempts, mut failures) = (0_u64, 0_u32, 0_u32);
+        while elapsed < 3600 {
+            attempts += 1;
+            failures += 1;
+            elapsed += source_delay(failures).as_secs();
+        }
+        assert!(attempts <= 20, "{attempts} attempts in an hour");
+    }
     use crate::github_issues::MasterIssue;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

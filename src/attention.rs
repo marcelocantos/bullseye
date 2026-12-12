@@ -258,7 +258,35 @@ fn save(path: &Path, document: &impl Serialize) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-fn lock(path: &Path) -> Result<std::fs::File, String> {
+/// Lock files some thread in this process holds (🎯T243). flock alone treats
+/// every `open` as a separate owner, so the daemon's own threads used to poll
+/// against each other — 100 source workers convoyed on one file, each with its
+/// own descriptor, and timed each other out. Threads now queue here first and
+/// only the winner touches the file, which leaves the flock to arbitrate
+/// between processes.
+static HELD: std::sync::Mutex<BTreeSet<PathBuf>> = std::sync::Mutex::new(BTreeSet::new());
+static RELEASED: std::sync::Condvar = std::sync::Condvar::new();
+/// Bounded so a re-entrant acquire fails loudly instead of hanging.
+const IN_PROCESS_LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// An attention state lock: this process's turn plus the cross-process flock.
+pub(crate) struct StateLock {
+    file: Option<std::fs::File>,
+    path: PathBuf,
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        // Release the flock before the next thread in this process is let in.
+        drop(self.file.take());
+        let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
+        held.remove(&self.path);
+        drop(held);
+        RELEASED.notify_all();
+    }
+}
+
+fn lock(path: &Path) -> Result<StateLock, String> {
     let parent = path.parent().ok_or("attention state has no parent")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     #[cfg(unix)]
@@ -271,7 +299,32 @@ fn lock(path: &Path) -> Result<std::fs::File, String> {
         .file_stem()
         .ok_or("state file has no name")?
         .to_string_lossy();
-    store::acquire_lock_file(parent.join(format!("{name}.lock"))).map_err(|e| e.to_string())
+    let lock_path = parent.join(format!("{name}.lock"));
+    let deadline = std::time::Instant::now() + IN_PROCESS_LOCK_WAIT;
+    let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
+    while held.contains(&lock_path) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(format!(
+                "timed out after {}s waiting for another thread of this process to release {}",
+                IN_PROCESS_LOCK_WAIT.as_secs(),
+                lock_path.display()
+            ));
+        }
+        held = RELEASED
+            .wait_timeout(held, left)
+            .unwrap_or_else(|p| p.into_inner())
+            .0;
+    }
+    held.insert(lock_path.clone());
+    drop(held);
+    // From here the guard owns the slot, so every exit path frees it.
+    let mut guard = StateLock {
+        file: None,
+        path: lock_path,
+    };
+    guard.file = Some(store::acquire_lock_file(guard.path.clone()).map_err(|e| e.to_string())?);
+    Ok(guard)
 }
 
 fn load_ledger(path: &Path) -> Result<TargetsFile, String> {
@@ -842,6 +895,44 @@ pub fn spawn() -> tokio::task::JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 🎯T243: the daemon's own threads queue for an attention lock instead of
+    /// timing each other out. 64 holders of 100 ms each need 6.4 s in total,
+    /// beyond the flock's 5 s wait, so polling the flock from every thread
+    /// (the old behaviour) fails here while queueing in-process succeeds, and
+    /// no two holders ever overlap.
+    #[test]
+    fn in_process_threads_queue_for_an_attention_lock() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const THREADS: usize = 64;
+        const HOLD: Duration = Duration::from_millis(100);
+        let dir = tempfile::tempdir().unwrap();
+        let path = Arc::new(dir.path().join("state/github-links.yaml"));
+        let inside = Arc::new(AtomicUsize::new(0));
+        let overlaps = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (path, inside, overlaps) = (path.clone(), inside.clone(), overlaps.clone());
+                std::thread::spawn(move || -> Result<(), String> {
+                    let _lock = lock(&path)?;
+                    if inside.fetch_add(1, Ordering::SeqCst) != 0 {
+                        overlaps.fetch_add(1, Ordering::SeqCst);
+                    }
+                    std::thread::sleep(HOLD);
+                    inside.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        assert_eq!(overlaps.load(Ordering::SeqCst), 0);
+        // Every guard released its slot: the next acquire is immediate.
+        assert!(HELD.lock().unwrap().is_empty());
+        drop(lock(&path).unwrap());
+    }
 
     fn date(day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 12, day).unwrap()
