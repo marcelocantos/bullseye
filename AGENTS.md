@@ -137,6 +137,21 @@ talks to that one process, and unreleased tool schemas must not reach
 them. To run unreleased code, set `BULLSEYE_BIN` and a different
 `BULLSEYE_ADDR`.
 
+**A daemon deploy keeps a stable code identity**: same path, same
+signing identifier, same team. macOS keys its removable-volume grant to
+the program, and a program it has not seen raises a prompt; until
+someone answers it, `open()` on `/Volumes/…` blocks for every process
+under that responsible app (2026-12-13: a fix run from a new path
+stalled `/Volumes/Storage` for half an hour). So an emergency fix on the
+shared port goes **in place** at the pinned path, with `BULLSEYE_BIN`
+set to that same path so the launcher does not refresh it from
+Homebrew; keep the previous binary beside it for rollback. Remove the
+override before the next release: `release-publish.sh` refuses while it
+is set. After any restart, `scripts/daemon-health.sh` asks the daemon to
+read one ledger per external volume with a timeout and reports
+"blocked, likely a macOS permission prompt on screen" instead of
+hanging; `release-publish.sh` and `launchd/install.sh` run it.
+
 Verify with `lsof -iTCP:18743 -sTCP:LISTEN`. **Do not probe `/mcp` with
 bare `curl`** — MCP answers JSON-RPC POSTs, so a plain GET returns
 nothing and reads as "server down".

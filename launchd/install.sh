@@ -116,3 +116,13 @@ until launchctl bootstrap "$DOMAIN" "$DEST" 2>/dev/null; do
   sleep 1
 done
 launchctl print "$DOMAIN/$LABEL" | grep -E '^	(state|pid) = '
+
+# Wait for the listener, then check the daemon can read external-volume
+# ledgers: a pending macOS permission prompt blocks them until answered.
+n=0
+until lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; do
+  n=$((n + 1))
+  [ "$n" -ge 30 ] && break
+  sleep 1
+done
+"$REPO/scripts/daemon-health.sh" "$ADDR" || echo "install: daemon health probe failed (see above)" >&2

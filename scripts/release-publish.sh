@@ -41,6 +41,17 @@ done
 
 require_gh
 
+# A BULLSEYE_BIN override in the LaunchAgent makes the launcher skip the
+# Homebrew/pinned refresh, so the restart below would bring back the
+# override's binary. Refuse before anything is published.
+agent_plist="$HOME/Library/LaunchAgents/com.marcelocantos.bullseye.plist"
+if [[ -f "$agent_plist" ]] &&
+	override="$(/usr/libexec/PlistBuddy -c 'Print :EnvironmentVariables:BULLSEYE_BIN' "$agent_plist" 2>/dev/null)"; then
+	echo "release-publish: the LaunchAgent sets BULLSEYE_BIN=${override}." >&2
+	echo "release-publish: remove it first: /usr/libexec/PlistBuddy -c 'Delete :EnvironmentVariables:BULLSEYE_BIN' ${agent_plist}" >&2
+	exit 1
+fi
+
 # `brew upgrade` updates the Cellar binary; the HTTP daemon on :18743
 # (LaunchAgent com.marcelocantos.bullseye, from launchd/install.sh) keeps
 # the old image until restarted. This is part of shipping — not an
@@ -97,6 +108,12 @@ restart_local_bullseye_daemon() {
 		exit 1
 	fi
 	echo "release-publish: daemon on :${port} pid ${pid} (${listen_bin}) — CLI ${want_version}" >&2
+	# Serving on the port is not enough: a pending macOS removable-volume
+	# prompt blocks every ledger read under /Volumes until answered.
+	if ! "$ROOT/scripts/daemon-health.sh" "127.0.0.1:${port}"; then
+		echo "release-publish: the daemon cannot read ledgers on an external volume (see above)" >&2
+		exit 1
+	fi
 }
 
 for triple in darwin-arm64 linux-amd64 linux-arm64; do
