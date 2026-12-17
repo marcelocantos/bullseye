@@ -31,6 +31,8 @@ updates=0
 tips=""
 while read -r local_ref local_sha remote_ref remote_sha || [[ -n "${local_ref:-}" ]]; do
 	[[ -z "${local_ref:-}" ]] && continue
+	# WIP backups under refs/backup/ are not releases; no gate attestation needed.
+	case "$remote_ref" in refs/backup/*) continue ;; esac
 	if [[ "$local_sha" == "$zero_sha" ]]; then
 		echo "pre-push: deleting $remote_ref on $remote (no gate for a deletion)"
 		continue
