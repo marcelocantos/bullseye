@@ -1,65 +1,82 @@
 #!/bin/sh
-# Prove install-pinned.sh replaces a live path without killing a process
-# that is already running from it, and that a newly started process runs.
+# install-pinned.sh is atomic-install plus the strict signer. A good
+# signature publishes by rename; a bad one leaves the live file alone.
 set -eu
 
 repo=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/bullseye-install-pinned.XXXXXX")
-trap 'rm -rf "$work"' EXIT HUP INT TERM
+pid=
+cleanup() {
+  if [ -n "${pid:-}" ]; then
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT HUP INT TERM
 
-cat > "$work/main.go" << 'EOF'
-package main
-
-import (
-	"fmt"
-	"os"
-	"time"
-)
-
-func main() {
-	fmt.Println("ready", os.Getpid())
-	time.Sleep(20 * time.Second)
+cat >"$work/v1.c" <<'EOF'
+#include <stdio.h>
+#include <unistd.h>
+int main(void) {
+    printf("ready\n");
+    fflush(stdout);
+    for (;;) pause();
 }
 EOF
-( cd "$work" && go mod init pinnedprobe >/dev/null && go build -o "$work/v1" . )
+cat >"$work/v2.c" <<'EOF'
+#include <stdio.h>
+int main(void) { printf("v2\n"); return 0; }
+EOF
+clang -o "$work/v1" "$work/v1.c"
+clang -o "$work/v2" "$work/v2.c"
 cp "$work/v1" "$work/live"
 chmod 755 "$work/live"
-codesign -s - -f --identifier com.marcelocantos.bullseye "$work/live" >/dev/null
 
-"$work/live" > "$work/run.out" 2>&1 &
+SIGN_IDENTITY=- "$repo/scripts/install-pinned.sh" "$work/v1" "$work/live"
+"$work/live" >"$work/run.out" 2>&1 &
 pid=$!
-sleep 0.3
+i=0
+while [ "$i" -lt 50 ]; do
+  if grep -q ready "$work/run.out" 2>/dev/null; then
+    break
+  fi
+  i=$((i + 1))
+  sleep 0.05
+done
 if ! kill -0 "$pid" 2>/dev/null; then
   echo "install-pinned-test: probe process failed to start" >&2
   exit 1
 fi
 
-# A second build, installed by rename.
-cat > "$work/main.go" << 'EOF'
-package main
-
-import "fmt"
-
-func main() { fmt.Println("v2") }
-EOF
-( cd "$work" && go build -o "$work/v2" . )
-# Skip Developer ID in the test: sign.sh keeps an already-valid signature
-# only when identifier and team match, so pre-sign the staging source ad hoc
-# and point sign.sh at a missing identity. The install still copies, then
-# renames; a failed codesign leaves the staged file runnable.
-SIGN_IDENTITY='atomic-install-test-missing-identity' \
-  "$repo/scripts/install-pinned.sh" "$work/v2" "$work/live"
-
+SIGN_IDENTITY=- "$repo/scripts/install-pinned.sh" "$work/v2" "$work/live"
 if ! kill -0 "$pid" 2>/dev/null; then
   echo "install-pinned-test: running process died after atomic install" >&2
   exit 1
 fi
 kill "$pid" 2>/dev/null || true
 wait "$pid" 2>/dev/null || true
+pid=
 
 out=$("$work/live")
 if [ "$out" != "v2" ]; then
   echo "install-pinned-test: new process printed '$out', want v2" >&2
+  exit 1
+fi
+mode=$(stat -f '%OLp' "$work/live")
+if [ "$mode" != "755" ]; then
+  echo "install-pinned-test: mode is $mode, want 755" >&2
+  exit 1
+fi
+
+before=$(shasum -a 256 "$work/live" | awk '{print $1}')
+if SIGN_IDENTITY='not-a-real-identity' "$repo/scripts/install-pinned.sh" "$work/v1" "$work/live"; then
+  echo "install-pinned-test: bad identity published" >&2
+  exit 1
+fi
+after=$(shasum -a 256 "$work/live" | awk '{print $1}')
+if [ "$before" != "$after" ]; then
+  echo "install-pinned-test: failed sign changed the live file" >&2
   exit 1
 fi
 echo "install-pinned-test: ok"

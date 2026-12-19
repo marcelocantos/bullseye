@@ -5,10 +5,9 @@
 #
 # Default destination: ~/.local/libexec/pinned/bullseye/bin/bullseye
 #
-# Copy to a sibling temp file, sign that file, then rename it onto the
-# live path. Never cp or codesign the live file: macOS treats an in-place
-# rewrite as a new, invalid image and kills running and newly started
-# processes with SIGKILL (Code Signature Invalid).
+# scripts/atomic-install.sh signs a temp file and renames it onto the live
+# path only if that signature verifies. A failed build, copy, or codesign
+# leaves the live file as it was.
 set -eu
 
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
@@ -20,17 +19,4 @@ src=$1
 dest=${2:-"$HOME/.local/libexec/pinned/bullseye/bin/bullseye"}
 repo=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 
-if [ ! -f "$src" ]; then
-  echo "install-pinned: source is not a file: $src" >&2
-  exit 1
-fi
-
-mkdir -p "$(dirname "$dest")"
-stage=$(mktemp "${dest}.new.XXXXXXXX")
-trap 'rm -f "$stage"' EXIT HUP INT TERM
-cp "$src" "$stage"
-chmod 755 "$stage"
-"$repo/scripts/sign.sh" com.marcelocantos.bullseye "$stage"
-mv -f "$stage" "$dest"
-trap - EXIT HUP INT TERM
-echo "installed $dest"
+exec "$repo/scripts/atomic-install.sh" "$src" "$dest" --sign "$repo/scripts/sign-strict.sh"

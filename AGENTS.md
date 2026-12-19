@@ -144,14 +144,14 @@ someone answers it, `open()` on `/Volumes/…` blocks for every process
 under that responsible app (2026-12-13: a fix run from a new path
 stalled `/Volumes/Storage` for half an hour). So an emergency fix on the
 shared port keeps the pinned path, with `BULLSEYE_BIN` set to that same
-path so the launcher does not refresh it from Homebrew. Install with
-`scripts/install-pinned.sh`: copy to a sibling temp file, sign that
-file, then rename it onto the live path. Never `cp` or `codesign` the
-live file. An in-place rewrite invalidates the page signatures and
-macOS kills running and newly started processes with
-`SIGKILL (Code Signature Invalid)` (2026-12-19: eight bullseye crashes
-while the pinned binary was replaced with `cp` and then signed in
-place). Keep the previous binary beside it for rollback. Remove the
+path so the launcher does not refresh it from Homebrew. Install with `scripts/install-pinned.sh`. It signs a sibling temp file
+and renames that file onto the live path only after `codesign -v`
+accepts it. A failed copy or signature leaves the live binary untouched.
+Never `cp` or `codesign` the live file. An in-place rewrite invalidates
+the page signatures and macOS kills running and newly started processes
+with `SIGKILL (Code Signature Invalid)` (2026-12-19: eight bullseye
+crashes while the pinned binary was replaced with `cp` and then signed
+in place). Keep the previous binary beside it for rollback. Remove the
 override before the next release: `release-publish.sh` refuses while it
 is set. After any restart, `scripts/daemon-health.sh` asks the daemon to
 read one ledger per external volume with a timeout and reports
@@ -286,6 +286,8 @@ team) survives rebuilds. Dev and release builds use the same identifier.
 - A missing identity or signing failure never fails a build: the binary stays
   ad hoc and the output says `could not sign`. `SIGN_IDENTITY=<name>` overrides
   the identity (use a bogus one to test that path). Say so when it happens.
+  `scripts/install-pinned.sh` is the live path and does not follow that rule:
+  it publishes only when the signature verifies.
 
 ## Release
 
