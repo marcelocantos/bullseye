@@ -118,6 +118,38 @@ EOF
 chmod 0755 "$mock/mv"
 expect_fail "rename fails" env PATH="$mock:$PATH" "$script" "$work/v1" "$dest" --sign -
 
+# A directory destination must be refused. mv would put the new file inside it.
+dir_dest=$work/dir-dest
+mkdir -p "$dir_dest"
+printf 'keep\n' >"$dir_dest/keep"
+before=$(shasum -a 256 "$dir_dest/keep" | awk '{print $1}')
+set +e
+"$script" "$work/v1" "$dir_dest" >"$work/out" 2>"$work/err"
+rc=$?
+set -e
+if [ "$rc" -eq 0 ]; then
+  fail "dest is directory: exited 0"
+fi
+if [ ! -d "$dir_dest" ]; then
+  fail "dest is directory: directory was replaced"
+fi
+after=$(shasum -a 256 "$dir_dest/keep" | awk '{print $1}')
+if [ "$before" != "$after" ]; then
+  fail "dest is directory: contents changed"
+fi
+extra=$(find "$dir_dest" -mindepth 1 ! -name keep -print)
+if [ -n "$extra" ]; then
+  fail "dest is directory: published inside it: $extra"
+fi
+left=$(find "$work" \( -name '.*.new.*' -o -name '.*.build.*' \) -print)
+if [ -n "$left" ]; then
+  fail "dest is directory: temp left behind: $left"
+fi
+if ! grep -q directory "$work/err"; then
+  fail "dest is directory: error does not say directory: $(cat "$work/err")"
+fi
+echo "ok dest is directory (exit $rc)"
+
 # Success: mode 0755, a valid signature, and a process already running from
 # dest survives the rename.
 "$script" "$work/v1" "$dest" --sign -

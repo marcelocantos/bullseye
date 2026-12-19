@@ -37,6 +37,13 @@ if [ ! -f "$src" ]; then
   exit 1
 fi
 
+# mv moves the new file inside a directory destination and leaves that
+# directory in place. Refuse, before any temp file exists.
+if [ -d "$dest" ]; then
+  echo "atomic-install: destination is a directory: $dest" >&2
+  exit 1
+fi
+
 # Same directory as DEST so the final rename does not cross volumes.
 dest_dir=$(dirname -- "$dest")
 mkdir -p -- "$dest_dir"
