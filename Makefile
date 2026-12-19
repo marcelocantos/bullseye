@@ -106,6 +106,11 @@ build:
 	cargo build
 	@scripts/sign.sh com.marcelocantos.bullseye target/debug/bullseye
 
+# Replace the pinned daemon binary by rename. Never cp or codesign the live file.
+install-pinned:
+	@test -n "$(SRC)" || { echo "usage: make install-pinned SRC=target/release/bullseye" >&2; exit 2; }
+	scripts/install-pinned.sh "$(SRC)"
+
 # --- release (local; the gate above is the preflight oracle) ----------
 #
 #   make release-dist  — build dist/bullseye-<ver>-{darwin-arm64,linux-*}.tar.gz
@@ -134,4 +139,4 @@ clean:
 	cargo clean
 	rm -rf dist
 
-.PHONY: gate gate-checks hooks tla bullseye test test-owner-attention test-owner-attention-source check fmt lint build release release-dist release-tap reachability clean
+.PHONY: gate gate-checks hooks tla bullseye test test-owner-attention test-owner-attention-source check fmt lint build install-pinned release release-dist release-tap reachability clean

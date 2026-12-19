@@ -143,9 +143,15 @@ the program, and a program it has not seen raises a prompt; until
 someone answers it, `open()` on `/Volumes/…` blocks for every process
 under that responsible app (2026-12-13: a fix run from a new path
 stalled `/Volumes/Storage` for half an hour). So an emergency fix on the
-shared port goes **in place** at the pinned path, with `BULLSEYE_BIN`
-set to that same path so the launcher does not refresh it from
-Homebrew; keep the previous binary beside it for rollback. Remove the
+shared port keeps the pinned path, with `BULLSEYE_BIN` set to that same
+path so the launcher does not refresh it from Homebrew. Install with
+`scripts/install-pinned.sh`: copy to a sibling temp file, sign that
+file, then rename it onto the live path. Never `cp` or `codesign` the
+live file. An in-place rewrite invalidates the page signatures and
+macOS kills running and newly started processes with
+`SIGKILL (Code Signature Invalid)` (2026-12-19: eight bullseye crashes
+while the pinned binary was replaced with `cp` and then signed in
+place). Keep the previous binary beside it for rollback. Remove the
 override before the next release: `release-publish.sh` refuses while it
 is set. After any restart, `scripts/daemon-health.sh` asks the daemon to
 read one ledger per external volume with a timeout and reports
