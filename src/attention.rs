@@ -929,8 +929,11 @@ mod tests {
             handle.join().unwrap().unwrap();
         }
         assert_eq!(overlaps.load(Ordering::SeqCst), 0);
-        // Every guard released its slot: the next acquire is immediate.
-        assert!(HELD.lock().unwrap().is_empty());
+        // Every guard released its slot: the next acquire is immediate. HELD is
+        // process-global and parallel tests lock their own paths, so check
+        // only this test's lock file.
+        let lock_path = path.parent().unwrap().join("github-links.lock");
+        assert!(!HELD.lock().unwrap().contains(&lock_path));
         drop(lock(&path).unwrap());
     }
 

@@ -31,6 +31,11 @@ gate:
 gate-checks: export BULLSEYE_GITHUB_AUTO_LINK = 0
 gate-checks:
 	@uv run --script scripts/bundle-licenses.py --check
+# The install scripts publish by rename so a running daemon is never killed
+# by an in-place overwrite. These tests are what catches a cp regression.
+	@log=$$(mktemp); \
+	  if { bash scripts/atomic-install_test.sh && sh scripts/install-pinned-test.sh; } >"$$log" 2>&1; then echo "✓ install scripts"; \
+	  else echo "✗ install scripts"; cat "$$log"; rm -f "$$log"; exit 1; fi; rm -f "$$log"
 	@log=$$(mktemp); \
 	  if cargo fmt --check >"$$log" 2>&1; then echo "✓ fmt"; \
 	  else echo "✗ fmt"; cat "$$log"; rm -f "$$log"; exit 1; fi; rm -f "$$log"

@@ -110,13 +110,18 @@ EOF
 chmod 0755 "$work/bad-sign"
 expect_fail "verify fails" "$script" "$work/v1" "$dest" --sign "$work/bad-sign"
 
-cat >"$mock/mv" <<'EOF'
+# A separate mock dir: with the cp mock on PATH too, the script stops before mv.
+mock_mv=$(mktemp -d "$work/mock-mv.XXXXXX")
+cat >"$mock_mv/mv" <<'EOF'
 #!/bin/bash
 echo "mv refused" >&2
 exit 1
 EOF
-chmod 0755 "$mock/mv"
-expect_fail "rename fails" env PATH="$mock:$PATH" "$script" "$work/v1" "$dest" --sign -
+chmod 0755 "$mock_mv/mv"
+expect_fail "rename fails" env PATH="$mock_mv:$PATH" "$script" "$work/v1" "$dest" --sign -
+if ! grep -q 'mv refused' "$work/err"; then
+  fail "rename fails: mv was never reached: $(cat "$work/err")"
+fi
 
 # A directory destination must be refused. mv would put the new file inside it.
 dir_dest=$work/dir-dest

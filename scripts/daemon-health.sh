@@ -24,7 +24,7 @@ STATE="${BULLSEYE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/bullseye}/atten
 # Read with grep only: never stat or list the volume from here, since a
 # blocked volume would hang this script too.
 candidates() {
-	grep -h -o -E '^ *(cwd|checkout): /Volumes/[^ ]+' \
+	grep -h -o -E '^ *(cwd|checkout): /Volumes/.+' \
 		"$STATE/routes.yaml" "$STATE/github-links.yaml" 2>/dev/null |
 		sed -E 's/^ *(cwd|checkout): //' | sort -u
 }
@@ -33,7 +33,7 @@ mcp() { # $1 = JSON-RPC body, $2 = session id (optional)
 	local headers=(-H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream'
 		-H 'MCP-Protocol-Version: 2025-06-18')
 	[ -n "${2:-}" ] && headers+=(-H "Mcp-Session-Id: $2")
-	curl -sS --max-time "$TIMEOUT_SECS" -D "$hdrs" "${headers[@]}" -d "$1" "$URL"
+	curl -fsS --max-time "$TIMEOUT_SECS" -D "$hdrs" "${headers[@]}" -d "$1" "$URL"
 }
 
 hdrs="$(mktemp)"
@@ -52,7 +52,9 @@ while IFS= read -r dir; do
 	volume="$(echo "$dir" | cut -d/ -f1-3)"
 	case "$seen" in *" $volume "*) continue ;; esac
 	seen="$seen$volume "
-	body="$(printf '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bullseye_query","arguments":{"cwd":"%s","view":"summary"}}}' "$dir")"
+	# Escape backslash and quote so a path cannot break out of the JSON string.
+	json_dir="$(printf '%s' "$dir" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+	body="$(printf '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bullseye_query","arguments":{"cwd":"%s","view":"summary"}}}' "$json_dir")"
 	started=$SECONDS
 	if mcp "$body" "$sid" >/dev/null; then
 		echo "daemon-health: ${volume} answered in $((SECONDS - started))s (${dir})" >&2
