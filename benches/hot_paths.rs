@@ -62,6 +62,9 @@ const SYNTH_SIZES: &[(&str, usize)] = &[
     ("synth-20k", 20_000),
 ];
 
+/// Target count of the `dense` fixture (see `synth::Profile::DENSE`).
+const DENSE_TARGETS: usize = 797;
+
 /// Repo sizes for the workspace-shaped portfolio fixture: one big
 /// ledger, a handful of mid-sized ones, and a long tail of small repos —
 /// the distribution `~/work` actually has (83 repos, ~6.7k targets).
@@ -160,6 +163,7 @@ fn build_fixtures(tmp: &Path) -> Vec<Fixture> {
             &synth::Shape {
                 targets: *n,
                 other_repos: vec!["org/other".to_string()],
+                profile: synth::Profile::STANDARD,
             },
         );
         store::save(&path, &ledger).expect("write synthetic ledger");
@@ -168,11 +172,25 @@ fn build_fixtures(tmp: &Path) -> Vec<Fixture> {
         let file = store::load(&path).expect("parse synthetic ledger");
         out.push(Fixture { name, path, file });
     }
-    let jevons = crate_root().join("benches/fixtures/jevons/bullseye.yaml");
-    let file = store::load(&jevons).expect("parse jevons fixture");
+    // A mature, mostly achieved, prose-heavy ledger: ~800 targets and
+    // ~2.3 MB, where parse and render cost is dominated by long
+    // multi-line fields rather than by graph size.
+    let dir = tmp.join("dense");
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    let path = dir.join("bullseye.yaml");
+    let ledger = synth::ledger(
+        SEED,
+        &synth::Shape {
+            targets: DENSE_TARGETS,
+            other_repos: Vec::new(),
+            profile: synth::Profile::DENSE,
+        },
+    );
+    store::save(&path, &ledger).expect("write dense ledger");
+    let file = store::load(&path).expect("parse dense ledger");
     out.push(Fixture {
-        name: "jevons",
-        path: jevons,
+        name: "dense",
+        path,
         file,
     });
     out
@@ -196,6 +214,7 @@ fn build_workspace(tmp: &Path, name: &'static str, sizes: &[usize]) -> Workspace
             &synth::Shape {
                 targets: *n,
                 other_repos: others,
+                profile: synth::Profile::STANDARD,
             },
         );
         let path = dir.join("bullseye.yaml");

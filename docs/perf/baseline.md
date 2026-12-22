@@ -59,17 +59,33 @@ because the gate still has to pass when the machine is busy.
 | summary | synth-20k | 20000 | 68019 | 70280 | 29 |
 | context | synth-20k | 20000 | 49879 | 51153 | 39 |
 | mermaid | synth-20k | 20000 | 9538 | 10148 | 195 |
-| parse | jevons | 797 | 17184 | 17480 | 114 |
-| render | jevons | 797 | 21356 | 22053 | 89 |
-| frontier | jevons | 797 | 161 | 171 | 300 |
-| validate | jevons | 797 | 297 | 311 | 300 |
-| summary | jevons | 797 | 451 | 481 | 300 |
-| context | jevons | 797 | 346 | 361 | 300 |
-| mermaid | jevons | 797 | 46 | 46 | 300 |
+| parse | dense | 797 | 434 | 453 | 300 |
+| render | dense | 797 | 22814 | 25973 | 71 |
+| frontier | dense | 797 | 539 | 584 | 300 |
+| validate | dense | 797 | 650 | 687 | 300 |
+| summary | dense | 797 | 1152 | 1255 | 300 |
+| context | dense | 797 | 687 | 735 | 300 |
+| mermaid | dense | 797 | 53 | 54 | 300 |
 | portfolio-cold | ws-80 | 5550 | 62668 | 66825 | 28 |
 | portfolio-warm | ws-80 | 5550 | 6684 | 7598 | 186 |
 | portfolio-cold | ws-20k | 20000 | 239278 | 448653 | 10 |
 | portfolio-warm | ws-20k | 20000 | 22622 | 64335 | 32 |
+
+### The `dense` fixture
+
+`dense` is a generated ledger (`synth::Profile::DENSE`, same seed as the
+`synth-*` rows): 797 targets, ~2.3 MB, ~80% achieved, mostly flat, with
+multi-line `context`, `acceptance` and `attestation` prose carrying most of
+the bytes — the shape of a mature, long-lived ledger, where parse and
+render cost tracks byte count rather than graph size. It replaces the
+snapshot of a real project's ledger that earlier revisions of this repo
+carried (benches/fixtures); nothing in it is derived from real content.
+
+Its rows were locked 2026-12-22 on the same machine, within the hour, as
+the numbers they replace; the other rows in the table above date from
+2026-09 and have not been re-locked here. For continuity, the rows it
+replaced measured (min µs): parse 415, render 25464, frontier 581,
+validate 610, summary 1085, context 719, mermaid 62.
 
 ## End-to-end reference (not gated)
 

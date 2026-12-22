@@ -3,13 +3,19 @@
 
 //! Deterministic synthetic ledgers for the perf harness.
 //!
-//! Real ledgers (jevons, mnemo, spyder) share a shape: a few hundred
-//! top-level targets, dotted families two or three levels deep, a
-//! majority of targets already achieved, `depends_on` edges that are
-//! mostly parent → child plus a sprinkling of cross-family edges, and
-//! long free-text `context` fields that dominate the byte count. This
-//! module produces that shape at any size from a fixed seed, so a
-//! benchmark row means the same thing on every run and every machine.
+//! Real ledgers share a shape: a few hundred top-level targets, dotted
+//! families two or three levels deep, a majority of targets already
+//! achieved, `depends_on` edges that are mostly parent → child plus a
+//! sprinkling of cross-family edges, and long free-text `context` fields
+//! that dominate the byte count. This module produces that shape at any
+//! size from a fixed seed, so a benchmark row means the same thing on
+//! every run and every machine.
+//!
+//! Two profiles: [`Profile::STANDARD`] (the original, light-prose shape
+//! behind the `synth-*` rows) and [`Profile::DENSE`] (a mature, mostly
+//! achieved, flat ledger whose byte count is dominated by multi-line
+//! `context`, `acceptance` and `attestation` prose — the shape the
+//! `dense` row measures). Nothing here is derived from a real project.
 //!
 //! The output validates cleanly under `graph::validate_blocking`:
 //! active parents list every dotted child in `depends_on` (🎯T39.1),
@@ -141,10 +147,20 @@ const WORDS: &[&str] = &[
 ];
 
 fn prose(rng: &mut Rng, words: usize) -> String {
+    prose_wrapped(rng, words, None)
+}
+
+/// Like [`prose`], with a newline in place of the space after every
+/// `wrap`th word.
+fn prose_wrapped(rng: &mut Rng, words: usize, wrap: Option<usize>) -> String {
     let mut s = String::with_capacity(words * 7);
     for i in 0..words {
         if i > 0 {
-            s.push(' ');
+            s.push(if wrap.is_some_and(|w| i % w == 0) {
+                '\n'
+            } else {
+                ' '
+            });
         }
         s.push_str(rng.pick(WORDS));
     }
@@ -154,8 +170,8 @@ fn prose(rng: &mut Rng, words: usize) -> String {
 /// Occasionally reference another target by id inside prose, the way
 /// real contexts do ("same class as 🎯T4.2"). Feeds the fake-edge
 /// heuristic's id-mention path.
-fn prose_with_ref(rng: &mut Rng, words: usize, ids: &[String]) -> String {
-    let mut s = prose(rng, words);
+fn prose_with_ref(rng: &mut Rng, words: usize, wrap: Option<usize>, ids: &[String]) -> String {
+    let mut s = prose_wrapped(rng, words, wrap);
     if !ids.is_empty() && rng.chance(0.3) {
         s.push_str(" — same class as 🎯");
         s.push_str(rng.pick(ids));
@@ -169,12 +185,114 @@ fn date(rng: &mut Rng) -> NaiveDate {
     NaiveDate::from_ymd_opt(2026, month, day).expect("valid synthetic date")
 }
 
+/// Generation knobs that change the *kind* of ledger, as opposed to its
+/// size. [`Profile::STANDARD`] reproduces the original generator
+/// byte-for-byte (the same RNG draws in the same order), so the locked
+/// `synth-*` baseline rows stay valid.
+#[derive(Clone, Copy)]
+pub struct Profile {
+    /// Probability a root target has no children.
+    pub childless_p: f64,
+    /// Children per parent: `1 + below(child_span)`.
+    pub child_span: usize,
+    /// Probability a child has no grandchildren.
+    pub grand_childless_p: f64,
+    /// Grandchildren per child: `1 + below(grand_span)`.
+    pub grand_span: usize,
+    /// Status mix, evaluated leaves first (see `ledger`).
+    pub achieved_p: f64,
+    pub set_aside_p: f64,
+    pub converging_p: f64,
+    /// Probability a target takes cross-family `depends_on` edges.
+    pub cross_family_p: f64,
+    /// Name length in words: `name_min + below(name_span)`.
+    pub name_min: usize,
+    pub name_span: usize,
+    /// Acceptance items: `1 + below(acceptance_items)`, each
+    /// `acceptance_min + below(acceptance_span)` words.
+    pub acceptance_items: usize,
+    pub acceptance_min: usize,
+    pub acceptance_span: usize,
+    /// Probability `context` is empty; otherwise
+    /// `context_min + below(context_span)` words.
+    pub context_empty_p: f64,
+    pub context_min: usize,
+    pub context_span: usize,
+    /// Attestation length in words: `attestation_min + below(attestation_span)`
+    /// (`span == 0` draws nothing, as the original did).
+    pub attestation_min: usize,
+    pub attestation_span: usize,
+    /// `Some(p)`: `value` is 0 with probability `p`, else a Fibonacci
+    /// draw. `None`: always a Fibonacci draw.
+    pub value_zero_p: Option<f64>,
+    /// `Some(p)`: a fraction `p` of targets carry 2–8 tags. `None`: the
+    /// original 10% chance of one tag.
+    pub many_tags_p: Option<f64>,
+    /// `Some(n)`: break prose onto a new line every `n` words, the way
+    /// long `context` fields are written in practice. `None`: one line.
+    pub wrap_words: Option<usize>,
+}
+
+impl Profile {
+    pub const STANDARD: Profile = Profile {
+        childless_p: 0.4,
+        child_span: 6,
+        grand_childless_p: 0.75,
+        grand_span: 4,
+        achieved_p: 0.6,
+        set_aside_p: 0.08,
+        converging_p: 0.35,
+        cross_family_p: 0.25,
+        name_min: 6,
+        name_span: 10,
+        acceptance_items: 3,
+        acceptance_min: 8,
+        acceptance_span: 12,
+        context_empty_p: 0.3,
+        context_min: 10,
+        context_span: 90,
+        attestation_min: 20,
+        attestation_span: 0,
+        value_zero_p: None,
+        many_tags_p: None,
+        wrap_words: None,
+    };
+
+    /// A mature ledger: ~80% achieved, ~78% roots, few cross-family edges,
+    /// ~2.9 KB of multi-line prose per target.
+    pub const DENSE: Profile = Profile {
+        childless_p: 0.88,
+        child_span: 3,
+        grand_childless_p: 0.9,
+        grand_span: 2,
+        achieved_p: 0.86,
+        set_aside_p: 0.65,
+        converging_p: 0.36,
+        cross_family_p: 0.04,
+        name_min: 8,
+        name_span: 12,
+        acceptance_items: 6,
+        acceptance_min: 20,
+        acceptance_span: 24,
+        context_empty_p: 0.02,
+        context_min: 30,
+        context_span: 270,
+        attestation_min: 50,
+        attestation_span: 80,
+        value_zero_p: Some(0.8),
+        many_tags_p: Some(0.45),
+        wrap_words: Some(38),
+    };
+}
+
 /// Shape knobs for one synthetic ledger.
 pub struct Shape {
     /// Total targets to generate (families are grown until this is met).
     pub targets: usize,
     /// Repo identifiers cross-repo edges may point at (empty → no cross edges).
     pub other_repos: Vec<String>,
+    /// Kind of ledger; see [`Profile`].
+    pub profile: Profile,
 }
 
 /// One generated target before status/edge resolution.
@@ -187,6 +305,7 @@ struct Draft {
 /// Generate a ledger of roughly `shape.targets` targets from `seed`.
 pub fn ledger(seed: u64, shape: &Shape) -> TargetsFile {
     let mut rng = Rng::new(seed);
+    let pf = shape.profile;
 
     // --- 1. Grow families: T<n>, T<n>.<m>, T<n>.<m>.<k>. ---
     let mut drafts: Vec<Draft> = Vec::with_capacity(shape.targets);
@@ -194,15 +313,19 @@ pub fn ledger(seed: u64, shape: &Shape) -> TargetsFile {
     while drafts.len() < shape.targets {
         family += 1;
         let root = format!("T{family}");
-        let n_children = if rng.chance(0.4) { 0 } else { 1 + rng.below(6) };
+        let n_children = if rng.chance(pf.childless_p) {
+            0
+        } else {
+            1 + rng.below(pf.child_span)
+        };
         let mut root_children = Vec::new();
         let mut pending: Vec<Draft> = Vec::new();
         for m in 1..=n_children {
             let child = format!("{root}.{m}");
-            let n_grand = if rng.chance(0.75) {
+            let n_grand = if rng.chance(pf.grand_childless_p) {
                 0
             } else {
-                1 + rng.below(4)
+                1 + rng.below(pf.grand_span)
             };
             let mut grand = Vec::new();
             for k in 1..=n_grand {
@@ -250,11 +373,11 @@ pub fn ledger(seed: u64, shape: &Shape) -> TargetsFile {
         let kids_terminal = child_lists[i]
             .iter()
             .all(|c| status.get(c).is_some_and(|s| s.is_terminal()));
-        let s = if kids_terminal && rng.chance(0.6) {
+        let s = if kids_terminal && rng.chance(pf.achieved_p) {
             Status::Achieved
-        } else if kids_terminal && rng.chance(0.08) {
+        } else if kids_terminal && rng.chance(pf.set_aside_p) {
             Status::SetAside
-        } else if rng.chance(0.35) {
+        } else if rng.chance(pf.converging_p) {
             Status::Converging
         } else {
             Status::Identified
@@ -271,7 +394,7 @@ pub fn ledger(seed: u64, shape: &Shape) -> TargetsFile {
 
         // Cross-family edges: only into earlier families (acyclic by
         // construction); an achieved target only onto terminal ones.
-        if d.family > 1 && rng.chance(0.25) {
+        if d.family > 1 && rng.chance(pf.cross_family_p) {
             for _ in 0..(1 + rng.below(2)) {
                 let cand = &drafts[rng.below(i)];
                 if cand.family >= d.family {
@@ -311,31 +434,42 @@ pub fn ledger(seed: u64, shape: &Shape) -> TargetsFile {
                 (Vec::new(), Vec::new())
             };
 
-        let acceptance = (0..(1 + rng.below(3)))
+        let acceptance = (0..(1 + rng.below(pf.acceptance_items)))
             .map(|_| {
-                let words = 8 + rng.below(12);
-                prose_with_ref(&mut rng, words, &all_ids[..i])
+                let words = pf.acceptance_min + rng.below(pf.acceptance_span);
+                prose_with_ref(&mut rng, words, pf.wrap_words, &all_ids[..i])
             })
             .collect();
-        let context_words = if rng.chance(0.3) {
+        let context_words = if rng.chance(pf.context_empty_p) {
             0
         } else {
-            10 + rng.below(90)
+            pf.context_min + rng.below(pf.context_span)
         };
-        let context = prose_with_ref(&mut rng, context_words, &all_ids[..i]);
+        let context = prose_with_ref(&mut rng, context_words, pf.wrap_words, &all_ids[..i]);
         let discovered = date(&mut rng);
 
-        let name_words = 6 + rng.below(10);
+        let name_words = pf.name_min + rng.below(pf.name_span);
         targets.insert(
             d.id.clone(),
             Target {
                 name: prose(&mut rng, name_words),
                 status: st,
-                value: *rng.pick(FIB),
+                value: match pf.value_zero_p {
+                    Some(p) if rng.chance(p) => 0.0,
+                    _ => *rng.pick(FIB),
+                },
                 cost: *rng.pick(FIB),
                 actual_cost: None,
                 set_aside_reason: (st == Status::SetAside).then(|| prose(&mut rng, 8)),
-                attestation: (st == Status::Achieved).then(|| prose(&mut rng, 20)),
+                attestation: (st == Status::Achieved).then(|| {
+                    let words = pf.attestation_min
+                        + if pf.attestation_span == 0 {
+                            0
+                        } else {
+                            rng.below(pf.attestation_span)
+                        };
+                    prose_wrapped(&mut rng, words, pf.wrap_words)
+                }),
                 acceptance,
                 checks: Vec::new(),
                 context,
@@ -343,10 +477,13 @@ pub fn ledger(seed: u64, shape: &Shape) -> TargetsFile {
                 depends_on,
                 cross_depends,
                 cross_enables,
-                tags: if rng.chance(0.1) {
-                    vec![rng.pick(WORDS).to_string()]
-                } else {
-                    Vec::new()
+                tags: match pf.many_tags_p {
+                    Some(p) if rng.chance(p) => (0..2 + rng.below(7))
+                        .map(|_| rng.pick(WORDS).to_string())
+                        .collect(),
+                    Some(_) => Vec::new(),
+                    None if rng.chance(0.1) => vec![rng.pick(WORDS).to_string()],
+                    None => Vec::new(),
                 },
                 strategy: None,
                 models: None,
