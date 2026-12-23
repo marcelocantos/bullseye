@@ -706,6 +706,9 @@ async fn serve_connection(mut socket: WebSocket, _slot: OwnedSemaphorePermit) {
     // Posts queued by the attention observer for this socket (🎯T231).
     let (outgoing, mut posts) = tokio::sync::mpsc::unbounded_channel::<String>();
     let connection = PostingConnection(crate::t3_posts::connection_id());
+    // T3's hello is the first frame on a connection; only that one is
+    // answered. A later hello is not a challenge and is refused below.
+    let mut first_frame = true;
     loop {
         tokio::select! {
             Some(frame) = posts.recv() => {
@@ -724,7 +727,8 @@ async fn serve_connection(mut socket: WebSocket, _slot: OwnedSemaphorePermit) {
                     }
                 };
                 // T3 challenges first when the manifest carries a secret.
-                if let Some(ack) = hello_ack(text.as_str()) {
+                let is_first = std::mem::replace(&mut first_frame, false);
+                if let Some(ack) = first_hello_ack(is_first, text.as_str()) {
                     if send(&mut socket, ack).await.is_err() {
                         return;
                     }
@@ -844,8 +848,6 @@ fn upgrade(headers: &HeaderMap, ws: WebSocketUpgrade, slots: Arc<Semaphore>) -> 
 
 /// Header carrying T3's identity challenge on the probe.
 const NONCE_HEADER: &str = "x-t3-nonce";
-/// T3's nonces are 32 hex characters; refuse anything absurd.
-const MAX_NONCE_BYTES: usize = 128;
 
 /// The secret and advertised `baseUrl` proofs are made from. Without
 /// them (nothing advertised) this process cannot prove anything, which
@@ -877,7 +879,7 @@ pub fn hello_ack(text: &str) -> Option<String> {
     let nonce = msg
         .get("nonce")
         .and_then(Value::as_str)
-        .filter(|n| !n.is_empty() && n.len() <= MAX_NONCE_BYTES);
+        .filter(|n| crate::t3_discovery::usable_nonce(n));
     let Some(nonce) = nonce else {
         eprintln!("bullseye: T3 hello frame without a usable nonce; not answering");
         return None;
@@ -885,6 +887,16 @@ pub fn hello_ack(text: &str) -> Option<String> {
     let (secret, base_url) = identity("hello")?;
     let proof = crate::t3_discovery::plugin_proof(secret, "ws", PLUGIN_ID, base_url, nonce);
     Some(json!({"type": "hello-ack", "proof": proof}).to_string())
+}
+
+/// [`hello_ack`] for the first frame of a connection only: a hello that
+/// comes later is never answered.
+pub fn first_hello_ack(is_first_frame: bool, text: &str) -> Option<String> {
+    if is_first_frame {
+        hello_ack(text)
+    } else {
+        None
+    }
 }
 
 /// Context-free compatibility probe: a plain `GET` (no `Upgrade`) names
@@ -902,7 +914,7 @@ fn probe(headers: &HeaderMap) -> Response {
         let nonce = value
             .to_str()
             .ok()
-            .filter(|n| !n.is_empty() && n.len() <= MAX_NONCE_BYTES);
+            .filter(|n| crate::t3_discovery::usable_nonce(n));
         let Some(nonce) = nonce else {
             eprintln!("bullseye: T3 probe has an invalid {NONCE_HEADER}; answering without proof");
             return None;
@@ -995,6 +1007,14 @@ mod tests {
         assert!(hello_ack(&subscribe("")).is_none());
         assert!(hello_ack(r#"{"type":"hello","protocol":1}"#).is_none());
         assert!(hello_ack("not json").is_none());
+        // Only the first frame of a connection is answered.
+        assert!(first_hello_ack(true, &hello).is_some());
+        assert!(first_hello_ack(false, &hello).is_none());
+        // A nonce must be lowercase hex.
+        for bad in ["ABCDEF", "00112233zz", "00 11", ""] {
+            let frame = format!(r#"{{"type":"hello","protocol":1,"nonce":"{bad}"}}"#);
+            assert!(hello_ack(&frame).is_none(), "nonce {bad:?} answered");
+        }
     }
 
     #[test]

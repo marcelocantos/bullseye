@@ -180,10 +180,18 @@ pub fn manifest_file_name() -> String {
 
 /// The `baseUrl` this daemon advertises, and the string every proof is
 /// bound to. T3 refuses a hostname such as `localhost`, so only an IP
-/// literal yields one.
+/// literal yields one, and only a loopback one.
 pub fn base_url(host: &str, port: u16) -> Option<String> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
-    let authority = match bare.parse::<IpAddr>().ok()? {
+    let ip = bare.parse::<IpAddr>().ok()?;
+    // T3 connects to loopback only, and the proof is good only for the
+    // address T3 dialled. Advertising an address the listener is not bound
+    // to, or one another local process could take, would let it relay
+    // proofs, so only a loopback listener is advertised, under its own IP.
+    if !ip.is_loopback() {
+        return None;
+    }
+    let authority = match ip {
         IpAddr::V6(ip) => format!("[{ip}]:{port}"),
         IpAddr::V4(ip) => format!("{ip}:{port}"),
     };
@@ -234,6 +242,7 @@ pub fn probe_body(proof: Option<&str>) -> String {
 /// One daemon's advertisement.
 pub struct Advertisement {
     path: PathBuf,
+    base_url: String,
     contents: String,
     /// Identity of the file this process renamed into place; `None` until
     /// published. Contents alone cannot prove ownership: a restarted daemon
@@ -283,19 +292,18 @@ impl Advertisement {
         let Some(url) = base_url(host, port) else {
             eprintln!(
                 "bullseye: T3 panel endpoint is not advertised: T3 requires an IP address \
-                 (for example 127.0.0.1), but the listener host is `{host}`"
+                 (for example 127.0.0.1) and only a loopback address is advertised, but the listener host is `{host}`"
             );
             return None;
         };
         let dir = manifest_dir_from_env()?;
-        let ad = Advertisement::in_dir(&dir, &url, process_secret()?);
-        set_advertised_base_url(&url);
-        Some(ad)
+        Some(Advertisement::in_dir(&dir, &url, process_secret()?))
     }
 
     fn in_dir(dir: &Path, base_url: &str, secret: &str) -> Advertisement {
         Advertisement {
             path: dir.join(manifest_file_name()),
+            base_url: base_url.to_string(),
             contents: manifest_contents(base_url, secret),
             published: None,
         }
@@ -326,6 +334,10 @@ impl Advertisement {
         match result {
             Ok(identity) => {
                 self.published = Some(identity);
+                // Proofs are answered only now that this process's manifest
+                // has replaced whatever a crashed run left, so T3 never sees
+                // this secret's proof against the old file's secret.
+                set_advertised_base_url(&self.base_url);
                 Ok(())
             }
             Err(e) => {
@@ -371,17 +383,45 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Write `bytes` to a new file at `path`, readable by its owner only. The
+/// file is created exclusively (`O_CREAT | O_EXCL`), which also refuses a
+/// symlink at `path`, so a planted link cannot redirect the secret. A
+/// leftover from an earlier run is removed first (removing a symlink
+/// removes the link, not its target); if something reappears in between,
+/// the create fails.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        // The create mode is filtered by the umask; apply 0600 outright.
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+/// T3's nonces are 32 hex characters; accept non-empty, bounded, lowercase
+/// hex and nothing else.
+pub fn usable_nonce(nonce: &str) -> bool {
+    const MAX_NONCE_BYTES: usize = 128;
+    !nonce.is_empty()
+        && nonce.len() <= MAX_NONCE_BYTES
+        && nonce
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Probe our own endpoint until it answers, and report whether the
@@ -552,23 +592,22 @@ mod tests {
 
     const URL: &str = "http://127.0.0.1:18743/plugins/t3";
 
-    // Vector computed with node:crypto from the v2 message in the Overseer's
-    // brief ("t3code-plugin-proof-v2\n" ctx id baseUrl nonce); T3's own v2
-    // function had not landed when this was written.
+    // T3's published test vector (docs/operations/panel-plugins.md,
+    // "Proving identity", in the T3 Code repo).
     const VECTOR_URL: &str = "http://127.0.0.1:49152/plugins/t3";
-    const VECTOR_SECRET: &str = "test-secret-0123456789abcdefghijklmnopqrstuv";
+    const VECTOR_SECRET: &str = "t3code-test-vector-secret-0123456789abcdef";
     const VECTOR_ID: &str = "github.com/example/example";
     const VECTOR_NONCE: &str = "00112233445566778899aabbccddeeff";
 
     #[test]
-    fn proofs_match_t3s_own_function() {
+    fn proofs_match_t3s_published_vector() {
         assert_eq!(
             plugin_proof(VECTOR_SECRET, "probe", VECTOR_ID, VECTOR_URL, VECTOR_NONCE),
-            "ab1b8786651afb6bb9311e38202ed656fb3cac5bf103e95f2dfe000273ac808a"
+            "7b0598f367d35fadc25c5981790b2f08e694dd9ead7d96835707448dc574f627"
         );
         assert_eq!(
             plugin_proof(VECTOR_SECRET, "ws", VECTOR_ID, VECTOR_URL, VECTOR_NONCE),
-            "c62c11831933df01340646e809349c2fa9e1051d3a864c27d85f1fb242299f0a"
+            "befdf9c1832237598f0e58883c735ac32f3d7a007ce396703dc704fad011c78a"
         );
     }
 
@@ -620,5 +659,65 @@ mod tests {
         assert_eq!(with["proof"], "abc");
         let without: serde_json::Value = serde_json::from_str(&probe_body(None)).unwrap();
         assert!(without.get("proof").is_none());
+    }
+
+    #[test]
+    fn nonce_must_be_bounded_lowercase_hex() {
+        assert!(usable_nonce(VECTOR_NONCE));
+        assert!(usable_nonce(&"a".repeat(128)));
+        for bad in ["", "ABCDEF", "0011zz", "00 11", "00\n11"] {
+            assert!(!usable_nonce(bad), "{bad:?}");
+        }
+        assert!(!usable_nonce(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn only_a_loopback_listener_is_advertised_under_its_own_address() {
+        assert_eq!(
+            base_url("127.0.0.2", 9).as_deref(),
+            Some("http://127.0.0.2:9/plugins/t3")
+        );
+        for host in [
+            "0.0.0.0",
+            "::",
+            "[::]",
+            "192.168.1.20",
+            "10.0.0.1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert_eq!(base_url(host, 9), None, "{host}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_never_writes_through_a_planted_link() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = std::env::temp_dir().join(format!("bullseye-t3-plant-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("plugins");
+        fs::create_dir_all(&dir).unwrap();
+        let victim = root.join("victim");
+        fs::write(&victim, "keep").unwrap();
+        let mut ad = Advertisement::in_dir(&dir, URL, "s3cret");
+        let name = ad
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        // Where publish puts its temp file.
+        symlink(
+            &victim,
+            dir.join(format!(".{name}.{}.tmp", std::process::id())),
+        )
+        .unwrap();
+        ad.publish().unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+        let mode = fs::metadata(ad.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(fs::read_to_string(ad.path()).unwrap().contains("s3cret"));
+        drop(ad);
+        let _ = fs::remove_dir_all(&root);
     }
 }
