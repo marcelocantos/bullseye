@@ -799,6 +799,19 @@ fn expected_manifest(port: u16) -> String {
     )
 }
 
+/// The manifest's `secret` (a fresh random value per daemon), and the
+/// manifest with it removed so the rest can be compared exactly.
+fn split_secret(manifest: &str) -> (String, String) {
+    let value: Value = serde_json::from_str(manifest).expect("manifest json");
+    let secret = value["secret"].as_str().expect("manifest has a secret");
+    assert!(secret.len() >= 32, "secret too short: {secret}");
+    let tail = format!(",\"secret\":\"{secret}\"}}\n");
+    let rest = manifest
+        .strip_suffix(&tail)
+        .expect("secret is the last key");
+    (secret.to_string(), format!("{rest}}}\n"))
+}
+
 fn wait_for_file(path: &Path) -> String {
     let deadline = Instant::now() + MANIFEST_DEADLINE;
     loop {
@@ -816,7 +829,12 @@ fn wait_for_file(path: &Path) -> String {
 
 fn wait_for_content(path: &Path, want: &str) {
     let deadline = Instant::now() + MANIFEST_DEADLINE;
-    while std::fs::read_to_string(path).ok().as_deref() != Some(want) {
+    while std::fs::read_to_string(path)
+        .ok()
+        .map(|text| split_secret(&text).1)
+        .as_deref()
+        != Some(want)
+    {
         assert!(
             Instant::now() < deadline,
             "{} never held the expected manifest",
@@ -890,7 +908,8 @@ fn disabled_endpoint_advertises_nothing_and_has_no_probe() {
 fn enabled_daemon_advertises_the_agreed_manifest_and_answers_the_probe() {
     let daemon = Daemon::start(&["--t3-plugin"], &[]);
     let path = manifest_path(&daemon);
-    assert_eq!(wait_for_file(&path), expected_manifest(daemon.port));
+    let (secret, bare) = split_secret(&wait_for_file(&path));
+    assert_eq!(bare, expected_manifest(daemon.port));
     // Atomic publication leaves no temporary files behind.
     assert_eq!(dir_entries(path.parent().expect("dir")), [MANIFEST_NAME]);
     #[cfg(unix)]
@@ -909,6 +928,23 @@ fn enabled_daemon_advertises_the_agreed_manifest_and_answers_the_probe() {
         r#"{"protocol":1,"id":"github.com/marcelocantos/bullseye","name":"Bullseye","scopes":["thread","environment","links","completions","post"],"links":[{"id":"target","prefix":"bullseye://","click":"card"}],"completions":[{"id":"target","trigger":"@","label":"Targets","prefix":"target","match":"^(🎯)?[Tt]\\d[\\d.]*$"}]}"#
     );
 
+    // With T3's nonce the probe also proves knowledge of the manifest secret.
+    let (_, _, body) = http_get(
+        daemon.port,
+        "/plugins/t3",
+        &[("X-T3-Nonce", "00112233445566778899aabbccddeeff")],
+    );
+    let body: Value = serde_json::from_str(&body).expect("probe json");
+    assert_eq!(
+        body["proof"],
+        bullseye::t3_discovery::plugin_proof(
+            &secret,
+            "probe",
+            CANONICAL_ID,
+            "00112233445566778899aabbccddeeff"
+        )
+    );
+
     // A browser's request is refused, probe or not.
     let (status, _, _) = http_get(
         daemon.port,
@@ -917,9 +953,27 @@ fn enabled_daemon_advertises_the_agreed_manifest_and_answers_the_probe() {
     );
     assert_eq!(status, 403);
 
-    // The panel WebSocket is unaffected by the probe.
+    // The panel WebSocket answers T3's hello with a proof, then serves as before.
     let ledger = daemon.ledger("ws", 1);
     let mut client = daemon.connect();
+    client.send(
+        &json!({"type": "hello", "protocol": 1, "nonce": "ffeeddccbbaa99887766554433221100"}),
+    );
+    match client.next(CHANGE_DEADLINE) {
+        Frame::Panels(ack) => {
+            assert_eq!(ack["type"], "hello-ack");
+            assert_eq!(
+                ack["proof"],
+                bullseye::t3_discovery::plugin_proof(
+                    &secret,
+                    "ws",
+                    CANONICAL_ID,
+                    "ffeeddccbbaa99887766554433221100"
+                )
+            );
+        }
+        _ => panic!("no hello-ack"),
+    }
     client.subscribe("s1", "th1", &ledger, None);
     assert_eq!(row_ids(&client.snapshot()), ["T1"]);
 }
@@ -944,12 +998,15 @@ fn xdg_data_home_is_honoured_and_a_relative_one_is_ignored() {
         &[("XDG_DATA_HOME", xdg.path().to_str().expect("utf8"))],
     );
     let path = xdg.path().join("t3code/plugins").join(MANIFEST_NAME);
-    assert_eq!(wait_for_file(&path), expected_manifest(daemon.port));
+    assert_eq!(
+        split_secret(&wait_for_file(&path)).1,
+        expected_manifest(daemon.port)
+    );
     assert!(!manifest_dir_under(daemon.sandbox.path()).exists());
 
     let relative = Daemon::start(&["--t3-plugin"], &[("XDG_DATA_HOME", "relative/data")]);
     assert_eq!(
-        wait_for_file(&manifest_path(&relative)),
+        split_secret(&wait_for_file(&manifest_path(&relative))).1,
         expected_manifest(relative.port)
     );
 }
@@ -987,13 +1044,16 @@ fn the_latest_publisher_owns_the_single_manifest_slot() {
     let env = [("XDG_DATA_HOME", shared.path().to_str().expect("utf8"))];
     let path = shared.path().join("t3code/plugins").join(MANIFEST_NAME);
     let mut a = Daemon::start(&["--t3-plugin"], &env);
-    assert_eq!(wait_for_file(&path), expected_manifest(a.port));
+    assert_eq!(
+        split_secret(&wait_for_file(&path)).1,
+        expected_manifest(a.port)
+    );
     let mut b = Daemon::start(&["--t3-plugin"], &env);
     wait_for_content(&path, &expected_manifest(b.port));
 
     terminate(&mut a.child);
     assert_eq!(
-        std::fs::read_to_string(&path).expect("newer advertisement survives"),
+        split_secret(&std::fs::read_to_string(&path).expect("newer advertisement survives")).1,
         expected_manifest(b.port)
     );
     assert_eq!(dir_entries(path.parent().expect("dir")), [MANIFEST_NAME]);
