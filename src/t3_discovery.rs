@@ -34,7 +34,9 @@
 //! compatible service is really there. A `GET` that upgrades is the panel
 //! WebSocket.
 //!
-//! **Identity.** The manifest also carries a `secret` (32 random bytes,
+//! **Identity.** The `baseUrl` must use an IP literal (T3 refuses
+//! `localhost`), so a daemon listening on a hostname does not advertise.
+//! The manifest also carries a `secret` (32 random bytes,
 //! base64url, fresh per process; the file is 0600). When T3's probe has an
 //! `X-T3-Nonce` header the answer adds a `proof` HMAC, and the panel
 //! socket answers T3's first `hello` frame with `hello-ack` (see
@@ -77,7 +79,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PROBE_BYTES: usize = 16 * 1024;
 
 /// Prefix of every proof message; versioned with T3's protocol.
-const PROOF_PREFIX: &str = "t3code-plugin-proof-v1";
+const PROOF_PREFIX: &str = "t3code-plugin-proof-v2";
 const SHA256_BLOCK: usize = 64;
 
 /// A fresh manifest secret: 32 random bytes, base64url without padding
@@ -108,10 +110,11 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
 
 /// What T3 expects to see to believe this process wrote its manifest:
 /// lowercase hex HMAC-SHA256 keyed by the secret over
-/// `t3code-plugin-proof-v1\n<context>\n<id>\n<nonce>`. `context` is
-/// `probe` for the HTTP probe and `ws` for the panel socket.
-pub fn plugin_proof(secret: &str, context: &str, id: &str, nonce: &str) -> String {
-    let message = format!("{PROOF_PREFIX}\n{context}\n{id}\n{nonce}");
+/// `t3code-plugin-proof-v2\n<context>\n<id>\n<baseUrl>\n<nonce>`.
+/// `context` is `probe` for the HTTP probe and `ws` for the panel socket;
+/// `base_url` is the exact `baseUrl` string in the manifest.
+pub fn plugin_proof(secret: &str, context: &str, id: &str, base_url: &str, nonce: &str) -> String {
+    let message = format!("{PROOF_PREFIX}\n{context}\n{id}\n{base_url}\n{nonce}");
     hmac_sha256(secret.as_bytes(), message.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -175,16 +178,37 @@ pub fn manifest_file_name() -> String {
     format!("{}.json", PLUGIN_ID.replace('/', "+"))
 }
 
-/// The manifest text for a daemon listening on `host:port`, carrying
-/// `secret` so T3 can tell this process from an impostor on the port.
-pub fn manifest_contents(host: &str, port: u16, secret: &str) -> String {
+/// The `baseUrl` this daemon advertises, and the string every proof is
+/// bound to. T3 refuses a hostname such as `localhost`, so only an IP
+/// literal yields one.
+pub fn base_url(host: &str, port: u16) -> Option<String> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
-    let authority = match bare.parse::<IpAddr>() {
-        Ok(IpAddr::V6(ip)) => format!("[{ip}]:{port}"),
-        _ => format!("{}:{port}", bare.to_ascii_lowercase()),
+    let authority = match bare.parse::<IpAddr>().ok()? {
+        IpAddr::V6(ip) => format!("[{ip}]:{port}"),
+        IpAddr::V4(ip) => format!("{ip}:{port}"),
     };
+    Some(format!("http://{authority}{PATH}"))
+}
+
+static BASE_URL: OnceLock<String> = OnceLock::new();
+
+/// Record the `baseUrl` this process advertises, for the probe and the
+/// socket's hello to bind their proofs to. The first call wins.
+pub fn set_advertised_base_url(url: &str) {
+    let _ = BASE_URL.set(url.to_string());
+}
+
+/// The advertised `baseUrl`, once there is one.
+pub fn advertised_base_url() -> Option<&'static str> {
+    BASE_URL.get().map(String::as_str)
+}
+
+/// The manifest text for a daemon whose endpoint is `base_url` (from
+/// [`base_url`]), carrying `secret` so T3 can tell this process from an
+/// impostor on the port.
+pub fn manifest_contents(base_url: &str, secret: &str) -> String {
     // Written by hand so the keys keep the documented order.
-    let base_url = json!(format!("http://{authority}{PATH}"));
+    let base_url = json!(base_url);
     format!(
         "{{\"protocol\":{MANIFEST_PROTOCOL},\"id\":\"{PLUGIN_ID}\",\"name\":\"{PLUGIN_NAME}\",\
          \"connection\":{{\"kind\":\"server\",\"baseUrl\":{base_url}}},\
@@ -256,14 +280,23 @@ impl Advertisement {
         if port == 0 {
             return None;
         }
+        let Some(url) = base_url(host, port) else {
+            eprintln!(
+                "bullseye: T3 panel endpoint is not advertised: T3 requires an IP address \
+                 (for example 127.0.0.1), but the listener host is `{host}`"
+            );
+            return None;
+        };
         let dir = manifest_dir_from_env()?;
-        Some(Advertisement::in_dir(&dir, host, port, process_secret()?))
+        let ad = Advertisement::in_dir(&dir, &url, process_secret()?);
+        set_advertised_base_url(&url);
+        Some(ad)
     }
 
-    fn in_dir(dir: &Path, host: &str, port: u16, secret: &str) -> Advertisement {
+    fn in_dir(dir: &Path, base_url: &str, secret: &str) -> Advertisement {
         Advertisement {
             path: dir.join(manifest_file_name()),
-            contents: manifest_contents(host, port, secret),
+            contents: manifest_contents(base_url, secret),
             published: None,
         }
     }
@@ -483,8 +516,8 @@ mod tests {
     #[test]
     fn a_restarted_daemon_on_the_same_endpoint_is_not_removed_by_its_predecessor() {
         let dir = std::env::temp_dir().join(format!("bullseye-t3-ad-{}", instance_token()));
-        let mut old = Advertisement::in_dir(&dir, "127.0.0.1", 18743, "s");
-        let mut new = Advertisement::in_dir(&dir, "127.0.0.1", 18743, "s");
+        let mut old = Advertisement::in_dir(&dir, URL, "s");
+        let mut new = Advertisement::in_dir(&dir, URL, "s");
         old.publish().expect("old publishes");
         new.publish().expect("new publishes");
         // Byte-identical contents: only ownership tells the two apart.
@@ -501,15 +534,28 @@ mod tests {
     #[test]
     fn manifest_has_the_agreed_shape() {
         assert_eq!(
-            manifest_contents("127.0.0.1", 18743, "sec"),
+            manifest_contents(URL, "sec"),
             "{\"protocol\":1,\"id\":\"github.com/marcelocantos/bullseye\",\"name\":\"Bullseye\",\"connection\":{\"kind\":\"server\",\"baseUrl\":\"http://127.0.0.1:18743/plugins/t3\"},\"secret\":\"sec\"}\n"
         );
-        assert!(manifest_contents("[::1]", 9, "s").contains("http://[::1]:9/plugins/t3"));
-        assert!(manifest_contents("LocalHost", 9, "s").contains("http://localhost:9/plugins/t3"));
+        assert_eq!(
+            base_url("[::1]", 9).as_deref(),
+            Some("http://[::1]:9/plugins/t3")
+        );
+        assert_eq!(
+            base_url("127.0.0.1", 9).as_deref(),
+            Some("http://127.0.0.1:9/plugins/t3")
+        );
+        // T3 refuses hostnames, so none is ever advertised.
+        assert_eq!(base_url("LocalHost", 9), None);
+        assert_eq!(base_url("example.com", 9), None);
     }
 
-    // Vector computed once from T3 Code's own `pluginProof`
-    // (apps/server/src/plugins/PluginManifests.ts, fork commit e7ae9785b32).
+    const URL: &str = "http://127.0.0.1:18743/plugins/t3";
+
+    // Vector computed with node:crypto from the v2 message in the Overseer's
+    // brief ("t3code-plugin-proof-v2\n" ctx id baseUrl nonce); T3's own v2
+    // function had not landed when this was written.
+    const VECTOR_URL: &str = "http://127.0.0.1:49152/plugins/t3";
     const VECTOR_SECRET: &str = "test-secret-0123456789abcdefghijklmnopqrstuv";
     const VECTOR_ID: &str = "github.com/example/example";
     const VECTOR_NONCE: &str = "00112233445566778899aabbccddeeff";
@@ -517,12 +563,12 @@ mod tests {
     #[test]
     fn proofs_match_t3s_own_function() {
         assert_eq!(
-            plugin_proof(VECTOR_SECRET, "probe", VECTOR_ID, VECTOR_NONCE),
-            "528b42ec1a5fdf3db84915a3fc52a7307e454090d7c2c27001e03d2006e3f9da"
+            plugin_proof(VECTOR_SECRET, "probe", VECTOR_ID, VECTOR_URL, VECTOR_NONCE),
+            "ab1b8786651afb6bb9311e38202ed656fb3cac5bf103e95f2dfe000273ac808a"
         );
         assert_eq!(
-            plugin_proof(VECTOR_SECRET, "ws", VECTOR_ID, VECTOR_NONCE),
-            "6ab429532871d9458ebeb37954f2d7927995940158a5dad5053524276e59580c"
+            plugin_proof(VECTOR_SECRET, "ws", VECTOR_ID, VECTOR_URL, VECTOR_NONCE),
+            "c62c11831933df01340646e809349c2fa9e1051d3a864c27d85f1fb242299f0a"
         );
     }
 
@@ -557,7 +603,7 @@ mod tests {
     fn published_manifest_is_private_and_holds_the_secret() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("bullseye-t3-sec-{}", instance_token()));
-        let mut ad = Advertisement::in_dir(&dir, "127.0.0.1", 18743, VECTOR_SECRET);
+        let mut ad = Advertisement::in_dir(&dir, URL, VECTOR_SECRET);
         ad.publish().unwrap();
         let mode = fs::metadata(ad.path()).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);

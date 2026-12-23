@@ -941,6 +941,7 @@ fn enabled_daemon_advertises_the_agreed_manifest_and_answers_the_probe() {
             &secret,
             "probe",
             CANONICAL_ID,
+            &format!("http://127.0.0.1:{}/plugins/t3", daemon.port),
             "00112233445566778899aabbccddeeff"
         )
     );
@@ -968,6 +969,7 @@ fn enabled_daemon_advertises_the_agreed_manifest_and_answers_the_probe() {
                     &secret,
                     "ws",
                     CANONICAL_ID,
+                    &format!("http://127.0.0.1:{}/plugins/t3", daemon.port),
                     "ffeeddccbbaa99887766554433221100"
                 )
             );

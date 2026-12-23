@@ -847,12 +847,31 @@ const NONCE_HEADER: &str = "x-t3-nonce";
 /// T3's nonces are 32 hex characters; refuse anything absurd.
 const MAX_NONCE_BYTES: usize = 128;
 
+/// The secret and advertised `baseUrl` proofs are made from. Without
+/// them (nothing advertised) this process cannot prove anything, which
+/// is logged because T3 will then refuse its posts.
+fn identity(what: &str) -> Option<(&'static str, &'static str)> {
+    let secret = crate::t3_discovery::process_secret();
+    let base_url = crate::t3_discovery::advertised_base_url();
+    if secret.is_none() || base_url.is_none() {
+        eprintln!(
+            "bullseye: T3 {what} asked for proof, but this process has no advertised identity \
+             (not advertised, or no secret); cannot prove it"
+        );
+    }
+    Some((secret?, base_url?))
+}
+
 /// Answer to T3's `{"type":"hello","protocol":1,"nonce":...}` frame, the
 /// first and only frame T3 sends before it has verified this plugin.
 /// `None` when `text` is not a hello.
 pub fn hello_ack(text: &str) -> Option<String> {
     let msg: Value = serde_json::from_str(text).ok()?;
     if msg.get("type").and_then(Value::as_str) != Some("hello") {
+        return None;
+    }
+    if msg.get("protocol").and_then(Value::as_u64) != Some(1) {
+        eprintln!("bullseye: T3 hello frame with an unsupported protocol; not answering");
         return None;
     }
     let nonce = msg
@@ -863,11 +882,8 @@ pub fn hello_ack(text: &str) -> Option<String> {
         eprintln!("bullseye: T3 hello frame without a usable nonce; not answering");
         return None;
     };
-    let Some(secret) = crate::t3_discovery::process_secret() else {
-        eprintln!("bullseye: T3 hello frame but this process has no secret; not answering");
-        return None;
-    };
-    let proof = crate::t3_discovery::plugin_proof(secret, "ws", PLUGIN_ID, nonce);
+    let (secret, base_url) = identity("hello")?;
+    let proof = crate::t3_discovery::plugin_proof(secret, "ws", PLUGIN_ID, base_url, nonce);
     Some(json!({"type": "hello-ack", "proof": proof}).to_string())
 }
 
@@ -882,14 +898,20 @@ fn probe(headers: &HeaderMap) -> Response {
     }
     // T3 sends a nonce when the manifest it read has a secret; the proof
     // shows this process wrote that manifest.
-    let proof = headers
-        .get(NONCE_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .filter(|n| !n.is_empty() && n.len() <= MAX_NONCE_BYTES)
-        .and_then(|nonce| {
-            crate::t3_discovery::process_secret()
-                .map(|secret| crate::t3_discovery::plugin_proof(secret, "probe", PLUGIN_ID, nonce))
-        });
+    let proof = headers.get(NONCE_HEADER).and_then(|value| {
+        let nonce = value
+            .to_str()
+            .ok()
+            .filter(|n| !n.is_empty() && n.len() <= MAX_NONCE_BYTES);
+        let Some(nonce) = nonce else {
+            eprintln!("bullseye: T3 probe has an invalid {NONCE_HEADER}; answering without proof");
+            return None;
+        };
+        let (secret, base_url) = identity("probe")?;
+        Some(crate::t3_discovery::plugin_proof(
+            secret, "probe", PLUGIN_ID, base_url, nonce,
+        ))
+    });
     (
         [
             (header::CONTENT_TYPE, "application/json"),
@@ -953,6 +975,7 @@ mod tests {
 
     #[test]
     fn hello_gets_a_hello_ack_with_a_verifiable_ws_proof() {
+        crate::t3_discovery::set_advertised_base_url("http://127.0.0.1:18743/plugins/t3");
         let nonce = "00112233445566778899aabbccddeeff";
         let hello = format!(r#"{{"type":"hello","protocol":1,"nonce":"{nonce}"}}"#);
         let ack: Value = serde_json::from_str(&hello_ack(&hello).expect("acked")).unwrap();
@@ -960,7 +983,13 @@ mod tests {
         let secret = crate::t3_discovery::process_secret().unwrap();
         assert_eq!(
             ack["proof"],
-            crate::t3_discovery::plugin_proof(secret, "ws", PLUGIN_ID, nonce)
+            crate::t3_discovery::plugin_proof(
+                secret,
+                "ws",
+                PLUGIN_ID,
+                crate::t3_discovery::advertised_base_url().unwrap(),
+                nonce
+            )
         );
         // Anything else, or a hello without a nonce, is not a challenge.
         assert!(hello_ack(&subscribe("")).is_none());
@@ -987,7 +1016,13 @@ mod tests {
         let secret = crate::t3_discovery::process_secret().unwrap();
         assert_eq!(
             body(&challenged)["proof"],
-            crate::t3_discovery::plugin_proof(secret, "probe", PLUGIN_ID, "abc123")
+            crate::t3_discovery::plugin_proof(
+                secret,
+                "probe",
+                PLUGIN_ID,
+                crate::t3_discovery::advertised_base_url().unwrap(),
+                "abc123"
+            )
         );
     }
 
