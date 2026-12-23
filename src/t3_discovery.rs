@@ -34,6 +34,12 @@
 //! compatible service is really there. A `GET` that upgrades is the panel
 //! WebSocket.
 //!
+//! **Identity.** The manifest also carries a `secret` (32 random bytes,
+//! base64url, fresh per process; the file is 0600). When T3's probe has an
+//! `X-T3-Nonce` header the answer adds a `proof` HMAC, and the panel
+//! socket answers T3's first `hello` frame with `hello-ack` (see
+//! [`plugin_proof`]). Without that proof T3 refuses this plugin's posts.
+//!
 //! **Lifecycle.** The manifest appears only once this process owns the
 //! listener (proved by an instance header on its own probe, so a daemon
 //! that lost the bind race never advertises or deletes another's file),
@@ -69,6 +75,64 @@ const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const READY_POLL: Duration = Duration::from_millis(50);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PROBE_BYTES: usize = 16 * 1024;
+
+/// Prefix of every proof message; versioned with T3's protocol.
+const PROOF_PREFIX: &str = "t3code-plugin-proof-v1";
+const SHA256_BLOCK: usize = 64;
+
+/// A fresh manifest secret: 32 random bytes, base64url without padding
+/// (43 characters, inside the 32 to 256 T3 accepts).
+pub fn new_secret() -> std::io::Result<String> {
+    use base64::Engine;
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// HMAC-SHA256 (RFC 2104) built on `sha2`, which is already a dependency.
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut block = [0u8; SHA256_BLOCK];
+    if key.len() > SHA256_BLOCK {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    inner.update(block.map(|b| b ^ 0x36));
+    inner.update(message);
+    let mut outer = Sha256::new();
+    outer.update(block.map(|b| b ^ 0x5c));
+    outer.update(inner.finalize());
+    outer.finalize().into()
+}
+
+/// What T3 expects to see to believe this process wrote its manifest:
+/// lowercase hex HMAC-SHA256 keyed by the secret over
+/// `t3code-plugin-proof-v1\n<context>\n<id>\n<nonce>`. `context` is
+/// `probe` for the HTTP probe and `ws` for the panel socket.
+pub fn plugin_proof(secret: &str, context: &str, id: &str, nonce: &str) -> String {
+    let message = format!("{PROOF_PREFIX}\n{context}\n{id}\n{nonce}");
+    hmac_sha256(secret.as_bytes(), message.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// This process's manifest secret, generated on first use. It lives only
+/// in memory and in the 0600 manifest. `None` if the system cannot
+/// supply randomness, in which case nothing is advertised.
+pub fn process_secret() -> Option<&'static str> {
+    static SECRET: OnceLock<Option<String>> = OnceLock::new();
+    SECRET
+        .get_or_init(|| match new_secret() {
+            Ok(secret) => Some(secret),
+            Err(e) => {
+                eprintln!("bullseye: cannot generate a T3 plugin secret ({e}); not advertising");
+                None
+            }
+        })
+        .as_deref()
+}
 
 /// Random per-process token; not a secret, only a way to tell this
 /// process's listener from another daemon's on the same port.
@@ -111,8 +175,9 @@ pub fn manifest_file_name() -> String {
     format!("{}.json", PLUGIN_ID.replace('/', "+"))
 }
 
-/// The manifest text for a daemon listening on `host:port`.
-pub fn manifest_contents(host: &str, port: u16) -> String {
+/// The manifest text for a daemon listening on `host:port`, carrying
+/// `secret` so T3 can tell this process from an impostor on the port.
+pub fn manifest_contents(host: &str, port: u16, secret: &str) -> String {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     let authority = match bare.parse::<IpAddr>() {
         Ok(IpAddr::V6(ip)) => format!("[{ip}]:{port}"),
@@ -122,19 +187,23 @@ pub fn manifest_contents(host: &str, port: u16) -> String {
     let base_url = json!(format!("http://{authority}{PATH}"));
     format!(
         "{{\"protocol\":{MANIFEST_PROTOCOL},\"id\":\"{PLUGIN_ID}\",\"name\":\"{PLUGIN_NAME}\",\
-         \"connection\":{{\"kind\":\"server\",\"baseUrl\":{base_url}}}}}\n"
+         \"connection\":{{\"kind\":\"server\",\"baseUrl\":{base_url}}},\
+         \"secret\":{secret}}}\n",
+        secret = json!(secret),
     )
 }
 
 /// The body a probe of [`PATH`] returns. `scopes` names the panel
-/// scopes served (🎯T116); T3 treats its absence as thread only.
-pub fn probe_body() -> String {
+/// scopes served (🎯T116); T3 treats its absence as thread only. `proof`
+/// is [`plugin_proof`] for context `probe`, present when T3 sent a nonce.
+pub fn probe_body(proof: Option<&str>) -> String {
+    let proof = proof.map_or(String::new(), |p| format!(",\"proof\":\"{p}\""));
     format!(
         "{{\"protocol\":{MANIFEST_PROTOCOL},\"id\":\"{PLUGIN_ID}\",\"name\":\"{PLUGIN_NAME}\",\
          \"scopes\":[\"thread\",\"environment\",\"links\",\"completions\",\"post\"],\
          \"links\":[{{\"id\":\"target\",\"prefix\":\"bullseye://\",\"click\":\"card\"}}],\
          \"completions\":[{{\"id\":\"target\",\"trigger\":\"@\",\"label\":\"Targets\",\
-         \"prefix\":\"target\",\"match\":\"^(🎯)?[Tt]\\\\d[\\\\d.]*$\"}}]}}"
+         \"prefix\":\"target\",\"match\":\"^(🎯)?[Tt]\\\\d[\\\\d.]*$\"}}]{proof}}}"
     )
 }
 
@@ -188,13 +257,13 @@ impl Advertisement {
             return None;
         }
         let dir = manifest_dir_from_env()?;
-        Some(Advertisement::in_dir(&dir, host, port))
+        Some(Advertisement::in_dir(&dir, host, port, process_secret()?))
     }
 
-    fn in_dir(dir: &Path, host: &str, port: u16) -> Advertisement {
+    fn in_dir(dir: &Path, host: &str, port: u16, secret: &str) -> Advertisement {
         Advertisement {
             path: dir.join(manifest_file_name()),
-            contents: manifest_contents(host, port),
+            contents: manifest_contents(host, port, secret),
             published: None,
         }
     }
@@ -414,8 +483,8 @@ mod tests {
     #[test]
     fn a_restarted_daemon_on_the_same_endpoint_is_not_removed_by_its_predecessor() {
         let dir = std::env::temp_dir().join(format!("bullseye-t3-ad-{}", instance_token()));
-        let mut old = Advertisement::in_dir(&dir, "127.0.0.1", 18743);
-        let mut new = Advertisement::in_dir(&dir, "127.0.0.1", 18743);
+        let mut old = Advertisement::in_dir(&dir, "127.0.0.1", 18743, "s");
+        let mut new = Advertisement::in_dir(&dir, "127.0.0.1", 18743, "s");
         old.publish().expect("old publishes");
         new.publish().expect("new publishes");
         // Byte-identical contents: only ownership tells the two apart.
@@ -432,10 +501,78 @@ mod tests {
     #[test]
     fn manifest_has_the_agreed_shape() {
         assert_eq!(
-            manifest_contents("127.0.0.1", 18743),
-            "{\"protocol\":1,\"id\":\"github.com/marcelocantos/bullseye\",\"name\":\"Bullseye\",\"connection\":{\"kind\":\"server\",\"baseUrl\":\"http://127.0.0.1:18743/plugins/t3\"}}\n"
+            manifest_contents("127.0.0.1", 18743, "sec"),
+            "{\"protocol\":1,\"id\":\"github.com/marcelocantos/bullseye\",\"name\":\"Bullseye\",\"connection\":{\"kind\":\"server\",\"baseUrl\":\"http://127.0.0.1:18743/plugins/t3\"},\"secret\":\"sec\"}\n"
         );
-        assert!(manifest_contents("[::1]", 9).contains("http://[::1]:9/plugins/t3"));
-        assert!(manifest_contents("LocalHost", 9).contains("http://localhost:9/plugins/t3"));
+        assert!(manifest_contents("[::1]", 9, "s").contains("http://[::1]:9/plugins/t3"));
+        assert!(manifest_contents("LocalHost", 9, "s").contains("http://localhost:9/plugins/t3"));
+    }
+
+    // Vector computed once from T3 Code's own `pluginProof`
+    // (apps/server/src/plugins/PluginManifests.ts, fork commit e7ae9785b32).
+    const VECTOR_SECRET: &str = "test-secret-0123456789abcdefghijklmnopqrstuv";
+    const VECTOR_ID: &str = "github.com/example/example";
+    const VECTOR_NONCE: &str = "00112233445566778899aabbccddeeff";
+
+    #[test]
+    fn proofs_match_t3s_own_function() {
+        assert_eq!(
+            plugin_proof(VECTOR_SECRET, "probe", VECTOR_ID, VECTOR_NONCE),
+            "528b42ec1a5fdf3db84915a3fc52a7307e454090d7c2c27001e03d2006e3f9da"
+        );
+        assert_eq!(
+            plugin_proof(VECTOR_SECRET, "ws", VECTOR_ID, VECTOR_NONCE),
+            "6ab429532871d9458ebeb37954f2d7927995940158a5dad5053524276e59580c"
+        );
+    }
+
+    #[test]
+    fn hmac_handles_keys_longer_than_a_block() {
+        // RFC 4231 test case 6: 131-byte key.
+        let key = [0xaau8; 131];
+        let mac = hmac_sha256(
+            &key,
+            b"Test Using Larger Than Block-Size Key - Hash Key First",
+        );
+        let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[test]
+    fn secrets_are_long_random_and_url_safe() {
+        let (a, b) = (new_secret().unwrap(), new_secret().unwrap());
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 43);
+        assert!(
+            a.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn published_manifest_is_private_and_holds_the_secret() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("bullseye-t3-sec-{}", instance_token()));
+        let mut ad = Advertisement::in_dir(&dir, "127.0.0.1", 18743, VECTOR_SECRET);
+        ad.publish().unwrap();
+        let mode = fs::metadata(ad.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let manifest: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(ad.path()).unwrap()).unwrap();
+        assert_eq!(manifest["secret"], VECTOR_SECRET);
+        ad.withdraw();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_body_carries_the_proof_only_when_given() {
+        let with: serde_json::Value = serde_json::from_str(&probe_body(Some("abc"))).unwrap();
+        assert_eq!(with["proof"], "abc");
+        let without: serde_json::Value = serde_json::from_str(&probe_body(None)).unwrap();
+        assert!(without.get("proof").is_none());
     }
 }

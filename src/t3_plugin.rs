@@ -723,6 +723,13 @@ async fn serve_connection(mut socket: WebSocket, _slot: OwnedSemaphorePermit) {
                         return;
                     }
                 };
+                // T3 challenges first when the manifest carries a secret.
+                if let Some(ack) = hello_ack(text.as_str()) {
+                    if send(&mut socket, ack).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
                 match parse_client_message(text.as_str()) {
                     Err(reason) => {
                         close_with(&mut socket, CLOSE_POLICY, &reason).await;
@@ -835,6 +842,35 @@ fn upgrade(headers: &HeaderMap, ws: WebSocketUpgrade, slots: Arc<Semaphore>) -> 
         .on_upgrade(move |socket| serve_connection(socket, slot))
 }
 
+/// Header carrying T3's identity challenge on the probe.
+const NONCE_HEADER: &str = "x-t3-nonce";
+/// T3's nonces are 32 hex characters; refuse anything absurd.
+const MAX_NONCE_BYTES: usize = 128;
+
+/// Answer to T3's `{"type":"hello","protocol":1,"nonce":...}` frame, the
+/// first and only frame T3 sends before it has verified this plugin.
+/// `None` when `text` is not a hello.
+pub fn hello_ack(text: &str) -> Option<String> {
+    let msg: Value = serde_json::from_str(text).ok()?;
+    if msg.get("type").and_then(Value::as_str) != Some("hello") {
+        return None;
+    }
+    let nonce = msg
+        .get("nonce")
+        .and_then(Value::as_str)
+        .filter(|n| !n.is_empty() && n.len() <= MAX_NONCE_BYTES);
+    let Some(nonce) = nonce else {
+        eprintln!("bullseye: T3 hello frame without a usable nonce; not answering");
+        return None;
+    };
+    let Some(secret) = crate::t3_discovery::process_secret() else {
+        eprintln!("bullseye: T3 hello frame but this process has no secret; not answering");
+        return None;
+    };
+    let proof = crate::t3_discovery::plugin_proof(secret, "ws", PLUGIN_ID, nonce);
+    Some(json!({"type": "hello-ack", "proof": proof}).to_string())
+}
+
 /// Context-free compatibility probe: a plain `GET` (no `Upgrade`) names
 /// the service and protocol and nothing else. T3 Code uses it to check a
 /// discovered manifest before it asks its user anything; no thread,
@@ -844,6 +880,16 @@ fn probe(headers: &HeaderMap) -> Response {
     if headers.contains_key(header::ORIGIN) {
         return (StatusCode::FORBIDDEN, "browser origins are not allowed\n").into_response();
     }
+    // T3 sends a nonce when the manifest it read has a secret; the proof
+    // shows this process wrote that manifest.
+    let proof = headers
+        .get(NONCE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|n| !n.is_empty() && n.len() <= MAX_NONCE_BYTES)
+        .and_then(|nonce| {
+            crate::t3_discovery::process_secret()
+                .map(|secret| crate::t3_discovery::plugin_proof(secret, "probe", PLUGIN_ID, nonce))
+        });
     (
         [
             (header::CONTENT_TYPE, "application/json"),
@@ -853,7 +899,7 @@ fn probe(headers: &HeaderMap) -> Response {
                 crate::t3_discovery::instance_token(),
             ),
         ],
-        crate::t3_discovery::probe_body(),
+        crate::t3_discovery::probe_body(proof.as_deref()),
     )
         .into_response()
 }
@@ -903,6 +949,46 @@ mod tests {
             })) => (cwd, filter),
             other => panic!("expected a thread subscribe, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn hello_gets_a_hello_ack_with_a_verifiable_ws_proof() {
+        let nonce = "00112233445566778899aabbccddeeff";
+        let hello = format!(r#"{{"type":"hello","protocol":1,"nonce":"{nonce}"}}"#);
+        let ack: Value = serde_json::from_str(&hello_ack(&hello).expect("acked")).unwrap();
+        assert_eq!(ack["type"], "hello-ack");
+        let secret = crate::t3_discovery::process_secret().unwrap();
+        assert_eq!(
+            ack["proof"],
+            crate::t3_discovery::plugin_proof(secret, "ws", PLUGIN_ID, nonce)
+        );
+        // Anything else, or a hello without a nonce, is not a challenge.
+        assert!(hello_ack(&subscribe("")).is_none());
+        assert!(hello_ack(r#"{"type":"hello","protocol":1}"#).is_none());
+        assert!(hello_ack("not json").is_none());
+    }
+
+    #[test]
+    fn probe_proves_the_secret_only_when_challenged() {
+        use axum::body::to_bytes;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let body = |headers: &HeaderMap| {
+            let response = probe(headers);
+            let bytes = rt
+                .block_on(to_bytes(response.into_body(), 1 << 20))
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        assert!(body(&HeaderMap::new()).get("proof").is_none());
+        let mut challenged = HeaderMap::new();
+        challenged.insert(NONCE_HEADER, "abc123".parse().unwrap());
+        let secret = crate::t3_discovery::process_secret().unwrap();
+        assert_eq!(
+            body(&challenged)["proof"],
+            crate::t3_discovery::plugin_proof(secret, "probe", PLUGIN_ID, "abc123")
+        );
     }
 
     #[test]

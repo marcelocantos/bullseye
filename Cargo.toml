@@ -47,6 +47,9 @@ serde_json = "1.0.149"
 serde_yaml_ng = "0.10.0"
 tempfile = "3"
 sha2 = "0.10"
+# T3 plugin identity proof: random manifest secret (base64url).
+getrandom = "0.3"
+base64 = "0.22"
 # Minimal set for bullseye + stdio MCP. Vendored SDK/transport patches
 # (vendor/) stop forcing tokio "full" — 🎯T47.
 tokio = { version = "1.50.0", default-features = false, features = [
