@@ -5,7 +5,10 @@
 //!
 //! Every ledger write made through Bullseye's locked mutation paths appends
 //! one entry: the content hash before and after, the targets whose stored
-//! form changed, and the author from [`crate::actor`]. The attention
+//! form changed, and the author from [`crate::actor`]. The entry is written
+//! before the ledger itself changes. The observer reads the ledger without
+//! the write lock, and one that saw the new ledger before its entry would
+//! read the gap as an unknown author. The attention
 //! observer compares two observations of a ledger by content hash; when the
 //! journal holds an unbroken chain of entries from the earlier hash to the
 //! later one, it knows exactly who touched each changed target.
@@ -283,5 +286,55 @@ mod tests {
             store::compute_content_hash(&previous)
         );
         config::set_external_root_override(None);
+    }
+
+    /// The observer reads the ledger without the write lock, so whatever new
+    /// ledger it sees must already have its journal entry; otherwise it reads
+    /// the gap as an unknown author and wakes the writer's own thread.
+    #[test]
+    fn the_new_ledger_is_never_visible_before_its_journal_entry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().to_path_buf();
+        config::set_external_root_override(Some(root_path.clone()));
+        attention_in_use(root.path());
+        let ledger = root.path().join("bullseye.yaml");
+        store::save(&ledger, &file_with(&[("T1", "start")])).unwrap();
+        let first = store::compute_content_hash(&store::parse_file_raw(&ledger).unwrap());
+
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let reader = {
+            let (ledger, first, done) = (ledger.clone(), first.clone(), done.clone());
+            std::thread::spawn(move || {
+                config::set_external_root_override(Some(root_path));
+                let mut seen = 0;
+                while !done.load(Ordering::Acquire) {
+                    let Ok(file) = store::parse_file_raw(&ledger) else {
+                        continue;
+                    };
+                    let hash = store::compute_content_hash(&file);
+                    if hash != first {
+                        seen += 1;
+                        if authors(&ledger, &first, &hash).is_none() {
+                            return Err(hash);
+                        }
+                    }
+                }
+                Ok(seen)
+            })
+        };
+        for n in 0..100 {
+            store::with_locked_mutation(&ledger, |file| {
+                file.targets.get_mut("T1").unwrap().name = format!("n{n}");
+                Ok::<(), crate::api::CodedError>(())
+            })
+            .unwrap();
+        }
+        done.store(true, Ordering::Release);
+        let outcome = reader.join().unwrap();
+        config::set_external_root_override(None);
+        let seen = outcome
+            .unwrap_or_else(|hash| panic!("ledger {hash} was visible with no journal entry"));
+        assert!(seen > 0, "the reader never saw a changed ledger");
     }
 }

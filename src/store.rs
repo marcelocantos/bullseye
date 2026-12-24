@@ -1467,9 +1467,11 @@ pub fn with_locked_write(path: &Path, file: &TargetsFile) -> Result<(), Mutation
     let _lock = acquire_lock(path)?;
     // Wholesale replacement: the prior state is whatever parses now (🎯T231).
     let before = parse_file_raw(path).ok();
-    persist_locked_targets(path, file, None)?;
+    // Journalled before the ledger changes, never after: an observer that
+    // sees the new ledger must already find its entry, or it reads the gap
+    // as an unknown author and wakes the writer's own thread.
     crate::write_journal::record(path, before.as_ref(), file);
-    Ok(())
+    persist_locked_targets(path, file, None)
 }
 
 /// Write raw ledger bytes under the project lock when parse fails until a
@@ -1567,11 +1569,15 @@ where
             });
         }
 
+        // Journalled before the ledger changes, never after: the attention
+        // observer polls the ledger without taking this lock, and one that
+        // sees the new ledger before its entry exists reads the gap as an
+        // unknown author and wakes the writer's own thread. An entry whose
+        // write then fails or loses a commit-mode race names a ledger state
+        // that never exists, which the observer's chain walk never reaches.
+        crate::write_journal::record(path, Some(&before), &file);
         match persist_locked_targets(path, &file, parent_before.as_deref()) {
-            Ok(()) => {
-                crate::write_journal::record(path, Some(&before), &file);
-                return Ok(output);
-            }
+            Ok(()) => return Ok(output),
             Err(MutationError::Conflict { .. })
                 if commit_mode && attempt + 1 < PERSIST_CONFLICT_ATTEMPTS =>
             {

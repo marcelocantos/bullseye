@@ -55,7 +55,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -179,21 +179,18 @@ pub fn manifest_file_name() -> String {
 }
 
 /// The `baseUrl` this daemon advertises, and the string every proof is
-/// bound to. T3 refuses a hostname such as `localhost`, so only an IP
-/// literal yields one, and only a loopback one.
+/// bound to. T3 refuses a hostname such as `localhost` and connects only to
+/// `127.0.0.1` and `[::1]`, so only those two yield one. The proof is good
+/// only for the address T3 dialled, and the manifest must name the address
+/// the listener is bound to: advertising any other address (`127.0.0.2`,
+/// `0.0.0.0`, a LAN address) would name one T3 will not dial, or one another
+/// local process could bind and relay proofs through.
 pub fn base_url(host: &str, port: u16) -> Option<String> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
-    let ip = bare.parse::<IpAddr>().ok()?;
-    // T3 connects to loopback only, and the proof is good only for the
-    // address T3 dialled. Advertising an address the listener is not bound
-    // to, or one another local process could take, would let it relay
-    // proofs, so only a loopback listener is advertised, under its own IP.
-    if !ip.is_loopback() {
-        return None;
-    }
-    let authority = match ip {
-        IpAddr::V6(ip) => format!("[{ip}]:{port}"),
-        IpAddr::V4(ip) => format!("{ip}:{port}"),
+    let authority = match bare.parse::<IpAddr>().ok()? {
+        IpAddr::V4(ip) if ip == Ipv4Addr::LOCALHOST => format!("{ip}:{port}"),
+        IpAddr::V6(ip) if ip == Ipv6Addr::LOCALHOST => format!("[{ip}]:{port}"),
+        _ => return None,
     };
     Some(format!("http://{authority}{PATH}"))
 }
@@ -291,8 +288,7 @@ impl Advertisement {
         }
         let Some(url) = base_url(host, port) else {
             eprintln!(
-                "bullseye: T3 panel endpoint is not advertised: T3 requires an IP address \
-                 (for example 127.0.0.1) and only a loopback address is advertised, but the listener host is `{host}`"
+                "bullseye: T3 Code connects only to 127.0.0.1 and [::1], so a listener on {host} is not advertised"
             );
             return None;
         };
@@ -318,6 +314,7 @@ impl Advertisement {
     pub fn publish(&mut self) -> std::io::Result<()> {
         let dir = self.path.parent().expect("manifest has a parent");
         create_private_dir(dir)?;
+        check_plugin_dir(dir)?;
         let name = self.path.file_name().expect("manifest has a name");
         let temp = dir.join(format!(
             ".{}.{}.tmp",
@@ -366,6 +363,47 @@ impl Drop for Advertisement {
     fn drop(&mut self) {
         self.withdraw();
     }
+}
+
+/// Refuse a plugin directory T3 Code would ignore, or one that could send
+/// the secret elsewhere, before anything is written: a symlink in its place,
+/// a directory other users can write (they could plant a manifest in it), or
+/// one another user owns. The reason becomes the log line.
+fn check_plugin_dir(dir: &Path) -> std::io::Result<()> {
+    let refuse = |why: String| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            why,
+        ))
+    };
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() {
+        return refuse(format!(
+            "{} is not a plain directory (a symlink or a file), so T3 Code ignores it",
+            dir.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o022 != 0 {
+            return refuse(format!(
+                "{} is writable by other users (mode {mode:o}), so T3 Code ignores it; chmod go-w it",
+                dir.display()
+            ));
+        }
+        // SAFETY: geteuid has no arguments and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if meta.uid() != me {
+            return refuse(format!(
+                "{} is owned by uid {}, not this user (uid {me}), so T3 Code ignores it",
+                dir.display(),
+                meta.uid()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
@@ -672,12 +710,9 @@ mod tests {
     }
 
     #[test]
-    fn only_a_loopback_listener_is_advertised_under_its_own_address() {
-        assert_eq!(
-            base_url("127.0.0.2", 9).as_deref(),
-            Some("http://127.0.0.2:9/plugins/t3")
-        );
+    fn only_the_addresses_t3_connects_to_are_advertised() {
         for host in [
+            "127.0.0.2",
             "0.0.0.0",
             "::",
             "[::]",
@@ -717,6 +752,45 @@ mod tests {
         let mode = fs::metadata(ad.path()).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert!(fs::read_to_string(ad.path()).unwrap().contains("s3cret"));
+        drop(ad);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_refuses_a_directory_t3_would_ignore() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = std::env::temp_dir().join(format!("bullseye-t3-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // Others can write it: they could plant a manifest.
+        let open = root.join("open");
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
+        let mut ad = Advertisement::in_dir(&open, URL, "s");
+        let err = ad.publish().unwrap_err().to_string();
+        assert!(err.contains("writable by other users"), "{err}");
+        assert_eq!(fs::read_dir(&open).unwrap().count(), 0, "wrote anyway");
+
+        // A link in its place could send the secret elsewhere.
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let linked = root.join("linked");
+        symlink(&elsewhere, &linked).unwrap();
+        let mut ad = Advertisement::in_dir(&linked, URL, "s");
+        let err = ad.publish().unwrap_err().to_string();
+        assert!(err.contains("not a plain directory"), "{err}");
+        assert_eq!(
+            fs::read_dir(&elsewhere).unwrap().count(),
+            0,
+            "wrote through the link"
+        );
+
+        // A private directory of ours is fine.
+        let fine = root.join("fine");
+        let mut ad = Advertisement::in_dir(&fine, URL, "s");
+        ad.publish().unwrap();
         drop(ad);
         let _ = fs::remove_dir_all(&root);
     }

@@ -80,6 +80,14 @@ fn init_repo(real: &Path, dir: &Path) {
     );
 }
 
+/// How long a child may take, measured from its spawn. Every child proves
+/// its bound by a short deadline of its own (300 ms) against a wedged
+/// process that would block for two minutes, so this only has to be far
+/// below that and far above a loaded machine's cost of starting the test
+/// binary and its helpers. The gate runs beside other agents' builds, where
+/// a 4 s limit expired before the child had started its 300 ms clock.
+const CHILD_LIMIT: Duration = Duration::from_secs(30);
+
 /// Re-exec this test in a child whose environment cannot leak into the
 /// rest of the suite (PATH, TMPDIR). The child sees `BULLSEYE_DEFECT_CHILD`.
 fn run_child(role: &str, extra: &[(&str, &std::ffi::OsStr)]) -> String {
@@ -115,11 +123,7 @@ fn run_child(role: &str, extra: &[(&str, &std::ffi::OsStr)]) -> String {
     std::thread::spawn(move || {
         let _ = tx.send(child.wait_with_output());
     });
-    let limit = if role == "gate-ancestry" || role == "hash-object" {
-        Duration::from_secs(4)
-    } else {
-        Duration::from_secs(20)
-    };
+    let limit = CHILD_LIMIT;
     match rx.recv_timeout(limit) {
         Ok(Ok(out)) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -241,7 +245,7 @@ fn tmpdir_writers_probe(via_link: bool) {
         std::thread::spawn(move || {
             let _ = tx.send(child.wait_with_output());
         });
-        match rx.recv_timeout(Duration::from_secs(15)) {
+        match rx.recv_timeout(CHILD_LIMIT) {
             Ok(Ok(out)) => {
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 let stderr = String::from_utf8_lossy(&out.stderr);
