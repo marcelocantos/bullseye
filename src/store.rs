@@ -302,11 +302,16 @@ const MAX_DISCOVER_DEPTH: usize = 64;
 /// `bullseye.yaml` at each level. Original v0.1.0 behaviour, still
 /// the first probe used by [`discover_anywhere`].
 pub fn discover(start_dir: &Path) -> Option<PathBuf> {
+    let path = find_in_repo(start_dir)?;
+    crate::attention::link::discovered(start_dir, &path);
+    Some(path)
+}
+
+fn find_in_repo(start_dir: &Path) -> Option<PathBuf> {
     let mut dir = start_dir.to_path_buf();
     for _ in 0..MAX_DISCOVER_DEPTH {
         let path = dir.join("bullseye.yaml");
         if path.is_file() {
-            crate::attention::link::discovered(start_dir, &path);
             return Some(path);
         }
         if !dir.pop() {
@@ -513,12 +518,15 @@ pub fn discover_anywhere(cwd: &Path) -> Option<PathBuf> {
 /// lies instead of being moved to its repo-keyed home; the next
 /// mutating tool call performs that tidy-up.
 pub fn discover_anywhere_readonly(cwd: &Path) -> Option<PathBuf> {
-    if let Some(path) = discover(cwd) {
-        return Some(path);
-    }
-    let path = find_external(&external_root(), cwd, false)?;
+    let path = probe_ledger(cwd)?;
     crate::attention::link::discovered(cwd, &path);
     Some(path)
+}
+
+/// Cheap poll probe. Check precedence (including new nearer ledgers and
+/// changes of origin) without registering links on every tick.
+pub(crate) fn probe_ledger(cwd: &Path) -> Option<PathBuf> {
+    find_in_repo(cwd).or_else(|| find_external(&external_root(), cwd, false))
 }
 
 /// Target path for a *new* targets file at the requested location.

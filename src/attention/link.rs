@@ -51,7 +51,7 @@ impl Ledger {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Connection {
     repo_id: Option<i64>,
     revision: Option<u64>,
@@ -66,7 +66,7 @@ struct Connection {
     credential_stamp: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct State {
     version: u32,
     #[serde(default)]
@@ -84,15 +84,20 @@ pub(super) fn acquire(routes: &Path) -> Result<super::StateLock, String> {
 }
 
 pub(super) fn read(routes: &Path) -> Result<State, String> {
+    Ok((*snapshot(routes)?).clone())
+}
+
+pub(super) fn snapshot(routes: &Path) -> Result<std::sync::Arc<State>, String> {
+    static CACHE: Parsed<State> = Parsed::new();
     let path = location(routes);
     let file = match std::fs::File::open(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(State {
+            return Ok(std::sync::Arc::new(State {
                 version: 1,
                 ledgers: BTreeMap::new(),
                 connections: BTreeMap::new(),
-            });
+            }));
         }
         Err(e) => return Err(format!("GitHub linking state: {e}")),
     };
@@ -106,8 +111,9 @@ pub(super) fn read(routes: &Path) -> Result<State, String> {
     if text.len() as u64 > MAX_SOURCE_BYTES {
         return Err("GitHub linking state exceeds16MiB".into());
     }
-    let state: State =
-        serde_yaml_ng::from_str(&text).map_err(|e| format!("GitHub linking state: {e}"))?;
+    let state = CACHE
+        .get(text)
+        .map_err(|e| format!("GitHub linking state: {e}"))?;
     if state.version != 1 {
         return Err("unsupported GitHub linking state version".into());
     }
@@ -118,7 +124,7 @@ pub(super) fn write(routes: &Path, state: &State) -> Result<(), String> {
     save(&location(routes), state)
 }
 
-pub(super) fn github_repo(cwd: &Path, ledger: &Path) -> Option<String> {
+pub(crate) fn github_repo(cwd: &Path, ledger: &Path) -> Option<String> {
     let parent = ledger.parent()?;
     let dir = if cwd.starts_with(parent) { parent } else { cwd };
     // Do not let the normal identity TTL hide an origin change or addition.
@@ -141,20 +147,26 @@ fn register(
     settings: &Settings,
 ) -> Result<(), String> {
     let _lock = acquire(routes)?;
-    let mut state = read(routes)?;
-    if let Some(old) = state.ledgers.get_mut(ledger)
+    let current = snapshot(routes)?;
+    if let Some(old) = current.ledgers.get(ledger)
         && old.repo == repo
         && &old.settings == settings
     {
-        if old.checkout != checkout {
-            old.checkout = checkout.into();
+        // Several worktrees or nested projects can share a ledger. Keep
+        // a valid checkout instead of swapping it on every poll.
+        if old.checkout != checkout
+            && !(old.checkout.is_dir() && github_repo(&old.checkout, ledger) == repo)
+        {
+            let mut state = (*current).clone();
+            state.ledgers.get_mut(ledger).unwrap().checkout = checkout.into();
             write(routes, &state)?;
         }
         return Ok(());
     }
-    if repo.is_none() && !state.ledgers.contains_key(ledger) {
+    if repo.is_none() && !current.ledgers.contains_key(ledger) {
         return Ok(());
     }
+    let mut state = (*current).clone();
     if !state.ledgers.contains_key(ledger) && state.ledgers.len() >= MAX_LEDGERS {
         return Err("automatic GitHub ledger limit reached (1024)".into());
     }
@@ -274,7 +286,7 @@ pub(super) fn subscriptions(
     if crate::settings::current().is_some_and(|settings| !settings.github.auto_link) {
         return Ok(Vec::new());
     }
-    let state = read(routes)?;
+    let state = snapshot(routes)?;
     let mut wanted = Vec::new();
     for (ledger, source) in &state.ledgers {
         if !source.settings.auto_link {
@@ -360,7 +372,7 @@ fn stamp(path: &Path) -> Option<String> {
 
 #[cfg(feature = "github-issues")]
 fn candidates(path: &Path) -> Result<Vec<(String, String, Settings)>, String> {
-    let state = read(path)?;
+    let state = snapshot(path)?;
     let now = chrono::Utc::now().timestamp();
     let mut wanted = BTreeMap::new();
     for source in state.ledgers.values().filter(|s| s.settings.auto_link) {
@@ -525,7 +537,7 @@ mod tests {
 
     #[test]
     fn origin_recognition_is_exact_and_handles_external_ledgers() {
-        let (dir, _path, ledger, _settings) = fixture();
+        let (dir, path, ledger, settings) = fixture();
         for args in [
             vec!["init", "-q"],
             vec!["remote", "add", "origin", "git@github.com:Owner/Repo.git"],
@@ -548,6 +560,12 @@ mod tests {
             github_repo(dir.path(), &dir.path().join("outside/ledger.yaml")).as_deref(),
             Some("owner/repo")
         );
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        for cwd in [dir.path(), &nested] {
+            register(&path, &ledger, cwd, github_repo(cwd, &ledger), &settings).unwrap();
+        }
+        assert_eq!(read(&path).unwrap().ledgers[&ledger].checkout, dir.path());
         assert!(
             std::process::Command::new("git")
                 .args([

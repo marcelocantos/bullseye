@@ -581,11 +581,16 @@ fn snapshot_frame(subscription_id: &str, panels: Vec<Value>) -> String {
     json!({"type": "panels", "subscriptionId": subscription_id, "panels": panels}).to_string()
 }
 
+#[cfg(test)]
+thread_local! { static RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 fn panels_for(
     watch: &Watch,
     today: NaiveDate,
     ledgers: &mut HashMap<PathBuf, LedgerRead>,
 ) -> Vec<Value> {
+    #[cfg(test)]
+    RENDERS.set(RENDERS.get() + 1);
     match watch {
         Watch::Thread { cwd, filter } => t3_panels::thread_panels(cwd, *filter, today, ledgers),
         Watch::Environment { projects, filter } => {
@@ -624,25 +629,77 @@ struct Sub {
     watch: Watch,
     /// Digest of the last frame sent; `None` until the first.
     sent: Option<[u8; 32]>,
+    inputs: Option<(std::time::Instant, NaiveDate, [u8; 32])>,
 }
 
-struct Job {
-    id: String,
-    watch: Watch,
-    sent: Option<[u8; 32]>,
+// Cache only the decision to skip a render, per subscription. Re-check
+// every workspace, including those without a ledger. Commit-mode reads
+// depend on a git ref, so leave those to the store.
+fn input_digest(watch: &Watch) -> Option<[u8; 32]> {
+    let mut hash = Sha256::new();
+    let mut add = |cwd: &Path| {
+        let Some(path) = crate::store::probe_ledger(cwd) else {
+            hash.update([0]);
+            return Some(());
+        };
+        if crate::store::persist_enabled_for(&path) {
+            return None;
+        }
+        let canonical = path.canonicalize().ok()?;
+        let meta = canonical.metadata().ok()?;
+        let origin = crate::settings::current()
+            .filter(|s| s.github.auto_link)
+            .and_then(|_| crate::attention::link::github_repo(cwd, &canonical));
+        let banner = crate::store::read_disk_content_hash_line(&canonical);
+        hash.update(format!(
+            "{:?}",
+            (canonical, meta.modified().ok()?, meta.len(), origin, banner)
+        ));
+        Some(())
+    };
+    match watch {
+        Watch::Thread { cwd, .. } => add(cwd)?,
+        Watch::Environment { projects, .. } => {
+            for project in projects {
+                add(&project.cwd)?;
+            }
+        }
+    }
+    Some(hash.finalize().into())
 }
 
-/// Frames that differ from what each job last sent. Blocking: reads
-/// ledgers and may run `git`. One ledger is read once per call however
-/// many subscriptions share it.
-fn changed_frames(jobs: Vec<Job>, today: NaiveDate) -> Vec<(String, [u8; 32], String)> {
-    let mut ledgers = HashMap::new();
+fn changed_frames(
+    subs: &mut HashMap<String, Sub>,
+    only: Option<&str>,
+    today: NaiveDate,
+) -> Vec<String> {
     let mut out = Vec::new();
-    for job in jobs {
-        let frame = snapshot_frame(&job.id, panels_for(&job.watch, today, &mut ledgers));
+    for (id, sub) in subs {
+        if only.is_some_and(|key| key != id) {
+            continue;
+        }
+        let inputs = input_digest(&sub.watch);
+        if let Some((at, day, old)) = sub.inputs
+            && day == today
+            && inputs == Some(old)
+            && !crate::cache::expired(at)
+        {
+            continue;
+        }
+        // A prior subscription may have read this path before our probe.
+        // Never stamp that older read with this subscription's newer inputs.
+        let mut ledgers = HashMap::new();
+        let frame = snapshot_frame(id, panels_for(&sub.watch, today, &mut ledgers));
+        // A transient read failure or concurrent change must get another poll.
+        sub.inputs = inputs
+            .filter(|key| {
+                ledgers.values().all(Result::is_ok) && input_digest(&sub.watch) == Some(*key)
+            })
+            .map(|key| (std::time::Instant::now(), today, key));
         let digest: [u8; 32] = Sha256::digest(frame.as_bytes()).into();
-        if job.sent != Some(digest) {
-            out.push((job.id, digest, frame));
+        if sub.sent != Some(digest) {
+            sub.sent = Some(digest);
+            out.push(frame);
         }
     }
     out
@@ -664,25 +721,17 @@ async fn refresh(
     subs: &mut HashMap<String, Sub>,
     only: Option<&str>,
 ) -> Result<(), ()> {
-    let jobs: Vec<Job> = subs
-        .iter()
-        .filter(|(id, _)| only.is_none_or(|o| o == id.as_str()))
-        .map(|(id, s)| Job {
-            id: id.clone(),
-            watch: s.watch.clone(),
-            sent: s.sent,
-        })
-        .collect();
-    let day = today();
-    let frames = tokio::task::spawn_blocking(move || changed_frames(jobs, day))
-        .await
-        .map_err(|_| ())?;
-    for (id, digest, frame) in frames {
+    let only = only.map(str::to_owned);
+    let mut owned = std::mem::take(subs);
+    let (updated, frames) = tokio::task::spawn_blocking(move || {
+        let frames = changed_frames(&mut owned, only.as_deref(), today());
+        (owned, frames)
+    })
+    .await
+    .map_err(|_| ())?;
+    *subs = updated;
+    for frame in frames {
         send(socket, frame).await?;
-        // The client may have unsubscribed while we waited; never revive.
-        if let Some(sub) = subs.get_mut(&id) {
-            sub.sent = Some(digest);
-        }
     }
     Ok(())
 }
@@ -756,7 +805,7 @@ async fn serve_connection(mut socket: WebSocket, _slot: OwnedSemaphorePermit) {
                         // Re-subscribing an id replaces it (a filter or project change).
                         subs.insert(
                             req.subscription_id.clone(),
-                            Sub { watch: req.watch, sent: None },
+                            Sub { watch: req.watch, sent: None, inputs: None },
                         );
                         if refresh(&mut socket, &mut subs, Some(&req.subscription_id)).await.is_err() {
                             return;
@@ -962,6 +1011,45 @@ pub fn route() -> MethodRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_polls_render_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("nested");
+        std::fs::create_dir(&cwd).unwrap();
+        let path = dir.path().join("bullseye.yaml");
+        std::fs::write(&path, include_str!("../tests/fixtures/bullseye.yaml")).unwrap();
+        let day = today();
+        let mut subs = HashMap::from([(
+            "s".to_owned(),
+            Sub {
+                watch: Watch::Thread {
+                    cwd: cwd.clone(),
+                    filter: PanelFilter::All,
+                },
+                sent: None,
+                inputs: None,
+            },
+        )]);
+        RENDERS.set(0);
+        for _ in 0..5 {
+            changed_frames(&mut subs, None, day);
+        }
+        assert_eq!(RENDERS.get(), 1);
+        changed_frames(&mut subs, None, day.succ_opt().unwrap());
+        assert_eq!(RENDERS.get(), 2);
+        let closer = cwd.join("bullseye.yaml");
+        std::fs::write(&closer, "targets: {}\n").unwrap();
+        assert_eq!(
+            changed_frames(&mut subs, None, day.succ_opt().unwrap()).len(),
+            1
+        );
+        std::fs::remove_file(closer).unwrap();
+        assert_eq!(
+            changed_frames(&mut subs, None, day.succ_opt().unwrap()).len(),
+            1
+        );
+    }
 
     fn subscribe(extra: &str) -> String {
         format!(

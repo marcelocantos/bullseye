@@ -199,7 +199,7 @@ fn cursor(
     config: &Source,
     repo: i64,
 ) -> Result<Option<Option<u64>>, String> {
-    let document = read_document(path)?;
+    let document = document_snapshot(path)?;
     match config {
         Source::Manual(config) => Ok(document
             .routes
@@ -215,7 +215,7 @@ fn cursor(
             {
                 return Ok(None);
             }
-            let state = link::read(path)?;
+            let state = link::snapshot(path)?;
             let Some(source) = config.automatic(&state, ledger) else {
                 return Ok(None);
             };

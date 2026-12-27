@@ -151,7 +151,7 @@ pub struct Reason {
     pub predicate: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Event {
     pub event: String,
     pub event_id: String,
@@ -163,7 +163,7 @@ pub struct Event {
     pub authority: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 struct Observation {
     config_hash: String,
@@ -194,13 +194,13 @@ fn is_zero(value: &i64) -> bool {
     *value == 0
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct Watch {
     config: OwnerConfig,
     observation: Observation,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 struct Document {
     version: u32,
@@ -225,19 +225,50 @@ pub fn in_use() -> bool {
 }
 
 fn read_document(path: &Path) -> Result<Document, String> {
+    Ok((*document_snapshot(path)?).clone())
+}
+
+// Each long poll checks the same two state files. Keep one immutable parse
+// of each, keyed by the exact bytes read, even under same-mtime replacement.
+// Never hold the cache lock across disk I/O. Writers still read under flock.
+struct Parsed<T>(std::sync::Mutex<Option<(String, std::sync::Arc<T>)>>);
+
+impl<T: serde::de::DeserializeOwned> Parsed<T> {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    fn get(&self, text: String) -> Result<std::sync::Arc<T>, serde_yaml_ng::Error> {
+        let mut slot = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((bytes, parsed)) = &*slot
+            && *bytes == text
+        {
+            return Ok(parsed.clone());
+        }
+        let parsed = std::sync::Arc::new(serde_yaml_ng::from_str::<T>(&text)?);
+        *slot = Some((text, parsed.clone()));
+        Ok(parsed)
+    }
+}
+
+fn document_snapshot(path: &Path) -> Result<std::sync::Arc<Document>, String> {
+    static CACHE: Parsed<Document> = Parsed::new();
     match std::fs::read_to_string(path) {
         Ok(text) => {
-            let document: Document =
-                serde_yaml_ng::from_str(&text).map_err(|e| format!("attention state: {e}"))?;
+            let document = CACHE
+                .get(text)
+                .map_err(|e| format!("attention state: {e}"))?;
             if document.version != DOCUMENT_VERSION {
                 return Err("unsupported attention state version".into());
             }
             Ok(document)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Document {
-            version: DOCUMENT_VERSION,
-            ..Default::default()
-        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(std::sync::Arc::new(Document {
+                version: DOCUMENT_VERSION,
+                ..Default::default()
+            }))
+        }
         Err(error) => Err(format!("attention state: {error}")),
     }
 }
@@ -657,7 +688,8 @@ fn tick_with(
         }
     }
     let scan_lock = lock(path)?;
-    let mut document = read_document(path)?;
+    let before = document_snapshot(path)?;
+    let mut document = (*before).clone();
     for (ledger, watch) in &mut document.routes {
         if let Err(error) = watch.config.validate() {
             watch.observation.last_error = Some(error);
@@ -715,7 +747,9 @@ fn tick_with(
             deliveries.push((ledger.clone(), watch.config.clone(), event.clone()));
         }
     }
-    save(path, &document)?;
+    if document != *before {
+        save(path, &document)?;
+    }
     drop(scan_lock);
     for (ledger, config, event) in deliveries {
         if !read_document(path)?
@@ -894,6 +928,20 @@ pub fn spawn() -> tokio::task::JoinHandle<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn identical_yaml_shares_one_parse_and_a_rewrite_invalidates_it() {
+        let cache = super::Parsed::<super::Document>::new();
+        let first = cache.get("version: 1".into()).unwrap();
+        for _ in 0..5 {
+            assert!(std::sync::Arc::ptr_eq(
+                &first,
+                &cache.get("version: 1".into()).unwrap()
+            ));
+        }
+        assert!(cache.get("version: [".into()).is_err());
+        assert_eq!(cache.get("version: 2".into()).unwrap().version, 2);
+    }
+
     use super::*;
 
     /// 🎯T243: the daemon's own threads queue for an attention lock instead of

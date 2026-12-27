@@ -48,7 +48,7 @@ const MAX_FILTER_ENTRIES: usize = 1000;
 /// Reasons listed in one post; the rest are counted.
 const MAX_LISTED_REASONS: usize = 50;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(super) struct Subscriber {
     /// The workspace T3 reported for the thread.
     cwd: PathBuf,
@@ -302,7 +302,8 @@ pub(super) fn tick(
 ) -> Result<(), String> {
     let deliveries = {
         let _lock = lock(path)?;
-        let mut document = read_document(path)?;
+        let before = super::document_snapshot(path)?;
+        let mut document = (*before).clone();
         if let Some(grants) = &grants {
             sync(&mut document.subscribers, grants);
         }
@@ -356,7 +357,9 @@ pub(super) fn tick(
                 deliveries.push((thread.clone(), event.clone()));
             }
         }
-        save(path, &document)?;
+        if document != *before {
+            save(path, &document)?;
+        }
         deliveries
     };
     // Post outside the lock: T3 may take seconds to answer.
@@ -541,7 +544,19 @@ mod tests {
         assert!(read_document(&state).unwrap().subscribers.is_empty());
         track(&ledger, "T2", "deux");
         tick_with_now(&state, 6_000, &t3);
+        let stamp =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&state)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
         tick_with_now(&state, 7_000, &t3);
+        assert_eq!(
+            std::fs::metadata(&state).unwrap().modified().unwrap(),
+            stamp
+        );
         assert!(t3.take().is_empty(), "revoked threads hear nothing");
         crate::config::set_external_root_override(None);
     }
