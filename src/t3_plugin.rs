@@ -1038,6 +1038,13 @@ mod tests {
         assert_eq!(RENDERS.get(), 1);
         changed_frames(&mut subs, None, day.succ_opt().unwrap());
         assert_eq!(RENDERS.get(), 2);
+        let edited = include_str!("../tests/fixtures/bullseye.yaml")
+            .replace("All tests pass on CI", "Updated after subscribe");
+        std::fs::write(&path, edited).unwrap();
+        let frames = changed_frames(&mut subs, None, day.succ_opt().unwrap());
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].contains("Updated after subscribe"));
+
         let closer = cwd.join("bullseye.yaml");
         std::fs::write(&closer, "targets: {}\n").unwrap();
         assert_eq!(
